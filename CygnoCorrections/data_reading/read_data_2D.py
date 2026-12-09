@@ -27,6 +27,13 @@ from yaml import Loader
 
 from data_reading.cluster import *
 from data_reading.clusterDataset import ConditionalClusterDataset
+from data_reading.run_filter import (
+    build_run_filter,
+    filter_data_map,
+    is_active,
+    parse_run_number,
+    print_run_filter_report,
+)
 
 selection_cfg = {
     "integral_min": 5000,
@@ -106,10 +113,18 @@ def process_single_file_task(
     return mapkey, isdata, chunk_path, root_file
 
 
-def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None):
+def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None, dry_run=False):
+    """
+    dry_run=True: applica solo il filtro sui run e stampa il report
+    (nessun download, nessun file scritto).
+    """
 
     with open("flow_configuration.yaml", "r") as stream:
         dictionary = yaml.load(stream, Loader)
+
+    run_filter_cfg = dictionary["data_inputs"].get("run_filter") or {}
+    run_filter = build_run_filter(run_filter_cfg)
+    run_filter_report = None
 
     with open("cluster_training_list.json", "r") as file:
         json_data = json.load(file)
@@ -137,7 +152,9 @@ def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None):
     sim_map = dictionary["data_inputs"]["sim_map"]
     data_map = dictionary["data_inputs"]["data_map"]
 
-    if reuse_sim_from is not None:
+    if reuse_sim_from is not None and dry_run:
+        maps = {"data": data_map}
+    elif reuse_sim_from is not None:
         print(f"\nCaricamento dataset SIM esistente da: {reuse_sim_from}")
         with open(reuse_sim_from, "rb") as f:
             old_bundle = pickle.load(f)
@@ -171,6 +188,9 @@ def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None):
                     map_dic[mapkey] = list(v)
 
             isdata = k == "data"
+            if isdata:
+                map_dic, run_filter_report = filter_data_map(map_dic, run_filter)
+                print_run_filter_report(run_filter_report, run_filter)
             for mapkey, files in map_dic.items():
                 for root_file in files:
                     tasks.append(
@@ -183,6 +203,18 @@ def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None):
                             chunks_dir,
                         )
                     )
+
+    if dry_run:
+        n_data = sum(1 for t in tasks if t[3])
+        print(
+            f"[dry-run] {len(tasks)} file da processare ({n_data} DATA, "
+            f"{len(tasks) - n_data} SIM). Nessun file scritto."
+        )
+        return run_filter_report
+
+    # run di ogni cluster DATA, allineato alle liste in data_clusters_dict (-1 = sconosciuto)
+    data_runs_dict = defaultdict(list)
+    failed_files = []
 
     print(f"\nAvvio processamento di {len(tasks)} file in parallelo...")
 
@@ -202,6 +234,10 @@ def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None):
 
                 if isdata:
                     data_clusters_dict[mapkey].extend(clusters)
+                    run = parse_run_number(completed_file, run_filter["pattern"])
+                    data_runs_dict[mapkey].extend(
+                        [run if run is not None else -1] * len(clusters)
+                    )
                 else:
                     sim_clusters_dict[mapkey].extend(clusters)
 
@@ -211,7 +247,15 @@ def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None):
 
             except Exception as e:
                 failed_file = futures[future][0]
+                failed_files.append(failed_file)
                 print(f"ERRORE irreversibile nel file {failed_file}:\n{e}")
+
+    if failed_files:
+        print(
+            f"\nATTENZIONE: {len(failed_files)} file falliti, NON inclusi nel dataset:"
+        )
+        for f in failed_files:
+            print(f"   {f}")
 
     metadata = {
         "version": conf,
@@ -240,11 +284,31 @@ def read_data_and_save(conf, reuse_sim_from=None, out_pkl=None):
         "data_keys": list(data_clusters_dict.keys()),
     }
 
+    # tracciabilità dei run: quali run sono entrati per chiave, quanti cluster ciascuno
+    runs_per_key = {}
+    for key, runs in data_runs_dict.items():
+        u, c = np.unique(np.asarray(runs, dtype=np.int64), return_counts=True)
+        runs_per_key[key] = {int(r): int(n) for r, n in zip(u, c)}
+    metadata["runs"] = {
+        "run_filter": run_filter_cfg,
+        "excluded": (
+            [(key, run, f) for key, run, f in run_filter_report["excluded"]]
+            if run_filter_report
+            else []
+        ),
+        "data_runs_per_key": runs_per_key,
+        "failed_files": failed_files,
+    }
+
     metadata["dataset_hash"] = hashlib.md5(str(metadata).encode()).hexdigest()
 
     dataset_bundle = {
         "data": dict(data_clusters_dict),
         "sim": dict(sim_clusters_dict),
+        # run per cluster, stesso ordine di dataset_bundle["data"][key]
+        "data_runs": {
+            k: np.asarray(v, dtype=np.int64) for k, v in data_runs_dict.items()
+        },
         "metadata": metadata,
     }
 
@@ -303,6 +367,19 @@ def _get_cached_cluster_scalars(c, dataset):
         sca_t = dataset.cluster_scalars_to_tensor(c, dataset.target_scalars)
         setattr(c, "_cached_scalars_tensor", sca_t)
     return sca_t
+
+
+# centro dell'immagine della camera (2304 x 2304 pixel), asse ottico
+IMAGE_CENTER = (1152.0, 1152.0)
+
+
+def _cluster_position(c):
+    """(xmean, ymean) del cluster nel sistema dei DATI; centro immagine se assente."""
+    x = getattr(c, "xmean", None)
+    y = getattr(c, "ymean", None)
+    if x is None or y is None or not np.isfinite(x) or not np.isfinite(y):
+        return IMAGE_CENTER
+    return (float(x), float(y))
 
 
 def make_cygno_collate_fn(dataset):
@@ -381,6 +458,16 @@ def make_cygno_collate_fn(dataset):
 
         out["sim_scalars"] = torch.stack(sim_scalars)
         out["data_scalars"] = torch.stack(data_scalars)
+
+        # posizione dei cluster sull'immagine [B, N, 2] (per gli operatori ottici)
+        out["sim_pos"] = torch.tensor(
+            [[_cluster_position(c) for c in b["sim_clusters"]] for b in batch],
+            dtype=torch.float32,
+        )
+        out["data_pos"] = torch.tensor(
+            [[_cluster_position(c) for c in b["data_clusters"]] for b in batch],
+            dtype=torch.float32,
+        )
 
         return out
 
@@ -574,10 +661,16 @@ if __name__ == "__main__":
         default="data/cache/cygno_clusters_dataset.pkl",
         help="File .pkl di output unito (SIM vecchia + DATA nuova)",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Mostra solo quali run DATA verrebbero esclusi dal run_filter, senza processare nulla",
+    )
     args = parser.parse_args()
 
     read_data_and_save(
         conf=args.configuration,
         reuse_sim_from=args.sim_pkl,
         out_pkl=args.out_pkl,
+        dry_run=args.dry_run,
     )

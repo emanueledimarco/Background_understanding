@@ -4,7 +4,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data_reading.read_data_2D import _get_cached_cluster_image
+from data_reading.read_data_2D import _cluster_position, _get_cached_cluster_image
 from training.clusterTraining import (
     CygnoTransportModel,
     _resolve_device,
@@ -23,6 +23,57 @@ def _find_matching_clusters(cluster_dict, target_key, atol=1e-4):
         ):
             matched.extend(clusters)
     return matched
+
+
+IMAGE_SIZE_PX = 2304.0
+
+
+def position_weights(sim_pos, data_pos, mode="xy", cell_px=128.0, r_bin_px=50.0,
+                     max_weight=20.0):
+    """
+    Pesi per i cluster SIM che riportano la loro distribuzione sull'immagine
+    a quella dei DATI della stessa chiave.
+      mode="xy": istogramma 2D in celle di cell_px pixel;
+      mode="r" : istogramma 1D nella distanza dal centro dell'immagine;
+      mode=None: pesi tutti 1.
+    Celle con DATI ma senza SIM non si possono ripesare: la frazione di DATI
+    coperta dalla SIM viene restituita (coverage). Pesi limitati a max_weight
+    e normalizzati a media 1.
+    """
+    sim_pos = np.asarray(sim_pos, dtype=np.float64).reshape(-1, 2)
+    data_pos = np.asarray(data_pos, dtype=np.float64).reshape(-1, 2)
+    n_s, n_d = len(sim_pos), len(data_pos)
+    if mode is None or n_s == 0 or n_d == 0:
+        return np.ones(n_s), 1.0
+
+    if mode == "xy":
+        edges = np.arange(0.0, IMAGE_SIZE_PX + cell_px, cell_px)
+        h_s, _, _ = np.histogram2d(sim_pos[:, 0], sim_pos[:, 1], bins=[edges, edges])
+        h_d, _, _ = np.histogram2d(data_pos[:, 0], data_pos[:, 1], bins=[edges, edges])
+        nb = len(edges) - 1
+        ix = np.clip(np.digitize(sim_pos[:, 0], edges) - 1, 0, nb - 1)
+        iy = np.clip(np.digitize(sim_pos[:, 1], edges) - 1, 0, nb - 1)
+        ratio = np.divide(h_d / n_d, h_s / n_s, out=np.zeros_like(h_d), where=h_s > 0)
+        w = ratio[ix, iy]
+    elif mode == "r":
+        c = IMAGE_SIZE_PX / 2.0
+        r_s = np.hypot(sim_pos[:, 0] - c, sim_pos[:, 1] - c)
+        r_d = np.hypot(data_pos[:, 0] - c, data_pos[:, 1] - c)
+        edges = np.arange(0.0, c * np.sqrt(2.0) + r_bin_px, r_bin_px)
+        h_s, _ = np.histogram(r_s, bins=edges)
+        h_d, _ = np.histogram(r_d, bins=edges)
+        idx = np.clip(np.digitize(r_s, edges) - 1, 0, len(edges) - 2)
+        ratio = np.divide(h_d / n_d, h_s / n_s, out=np.zeros_like(h_d, dtype=float),
+                          where=h_s > 0)
+        w = ratio[idx]
+    else:
+        raise ValueError("mode deve essere 'xy', 'r' o None")
+
+    coverage = float((h_d * (h_s > 0)).sum() / max(h_d.sum(), 1.0))
+    w = np.minimum(w, max_weight)
+    if w.sum() > 0:
+        w = w * (len(w) / w.sum())
+    return w, coverage
 
 
 @torch.inference_mode()
@@ -75,7 +126,10 @@ def _transport_clusters_to_scalars(
         d_cond = data_cond_base.expand(m, -1)
 
         s_scal = compute_physical_scalars_from_image(s_img)
-        out = model(s_img, s_cond, d_cond, s_scal)
+        s_pos = torch.tensor(
+            [_cluster_position(c) for c in chunk], dtype=torch.float32, device=device
+        )
+        out = model(s_img, s_cond, d_cond, s_scal, sim_pos=s_pos)
         pred_img = F.relu(out["pred_images"])
         p_scal = compute_physical_scalars_from_image(pred_img)
 
@@ -98,6 +152,8 @@ def run_validation_sweep_from_dict(
     sweep_var="H",
     device=None,
     chunk_size=1024,
+    output_dir="plot/validation_plots",
+    reweight="xy",
 ):
     device = _resolve_device(device)
     model.to(device).eval()
@@ -137,6 +193,8 @@ def run_validation_sweep_from_dict(
     all_data_scalars_dict = {}
     all_pred_scalars_dict = {}
     all_sim_scalars_dict = {}
+    all_sim_pos_dict = {}
+    all_data_pos_dict = {}
 
     atol = 1e-4
     dataset = getattr(loader, "dataset", None)
@@ -181,6 +239,14 @@ def run_validation_sweep_from_dict(
 
             all_data_scalars_dict[row_key] = (
                 [real_scalars] if len(real_scalars) > 0 else []
+            )
+            all_data_pos_dict[row_key] = (
+                [np.array([_cluster_position(c) for c in data_clusters])]
+                if data_clusters else []
+            )
+            all_sim_pos_dict[row_key] = (
+                [np.array([_cluster_position(c) for c in sim_clusters])]
+                if sim_clusters else []
             )
             all_sim_scalars_dict[row_key] = (
                 [sim_scalars] if len(sim_scalars) > 0 else []
@@ -234,6 +300,11 @@ def run_validation_sweep_from_dict(
                 sim_flat = matched_sim.view(B_s * N_s, 1, H_s, W_s)
                 sim_cond_flat = matched_cond.repeat_interleave(N_s, dim=0)
                 sim_scalars_flat = compute_physical_scalars_from_image(sim_flat)
+                sim_pos_flat = (
+                    batch["sim_pos"][torch_sim_mask].reshape(B_s * N_s, 2).to(device)
+                    if "sim_pos" in batch
+                    else None
+                )
 
             for current_key in chosen_keys:
                 target_P, target_T, target_H = (
@@ -247,6 +318,8 @@ def run_validation_sweep_from_dict(
                     all_data_scalars_dict[row_key] = []
                     all_pred_scalars_dict[row_key] = []
                     all_sim_scalars_dict[row_key] = []
+                    all_sim_pos_dict[row_key] = []
+                    all_data_pos_dict[row_key] = []
 
                 data_mask = (
                     (np.abs(batch_data_z - z_val) < atol)
@@ -269,6 +342,11 @@ def run_validation_sweep_from_dict(
                     all_data_scalars_dict[row_key].append(
                         data_scalars.cpu().numpy()
                     )
+                    if "data_pos" in batch:
+                        all_data_pos_dict[row_key].append(
+                            batch["data_pos"][torch.from_numpy(data_mask)]
+                            .reshape(-1, 2).numpy()
+                        )
 
                 if has_sim:
                     target_cond_flat = torch.tensor(
@@ -282,6 +360,7 @@ def run_validation_sweep_from_dict(
                         sim_cond_flat,
                         target_cond_flat,
                         sim_scalars_flat,
+                        sim_pos=sim_pos_flat,
                     )
                     pred_clamped_flat = F.relu(out["pred_images"])
                     pred_scalars = compute_physical_scalars_from_image(
@@ -294,14 +373,34 @@ def run_validation_sweep_from_dict(
                     all_sim_scalars_dict[row_key].append(
                         sim_scalars_flat.cpu().numpy()
                     )
+                    if sim_pos_flat is not None:
+                        all_sim_pos_dict[row_key].append(sim_pos_flat.cpu().numpy())
 
     # -----------------------
     # 3. Configurazione e generazione dei Grafici
     # -----------------------
     print("===> Done filling distributions. Now plotting...")
 
-    output_dir = "plot/validation_plots"
     os.makedirs(output_dir, exist_ok=True)
+
+    # Pesi di posizione: la SIM (e la SIM corretta, stessi cluster) viene
+    # ripesata sulla distribuzione in xy dei DATI di ogni chiave.
+    sim_weights_dict = {}
+    for row_key in all_sim_scalars_dict:
+        n_sim = sum(len(a) for a in all_sim_scalars_dict[row_key])
+        sp = all_sim_pos_dict.get(row_key) or []
+        dp = all_data_pos_dict.get(row_key) or []
+        if reweight is None or not sp or not dp:
+            sim_weights_dict[row_key] = np.ones(n_sim)
+            if reweight is not None:
+                print(f"\t[reweight] {row_key}: posizioni mancanti, nessun peso")
+            continue
+        w, cov = position_weights(np.concatenate(sp), np.concatenate(dp), mode=reweight)
+        sim_weights_dict[row_key] = w
+        n_eff = w.sum() ** 2 / max((w * w).sum(), 1e-12)
+        print(f"\t[reweight {reweight}] {row_key}: DATI coperti dalla SIM {100*cov:.1f}%, "
+              f"N_eff SIM {n_eff:.0f}/{len(w)}")
+    rw_tag = f" ({reweight}-rew.)" if reweight else ""
     sim_key_str = "_".join(f"{x:g}".replace(".", "p") for x in target_sim_key)
 
     # Indici in compute_physical_scalars_from_image (8 scalari):
@@ -384,16 +483,21 @@ def run_validation_sweep_from_dict(
                 if col_idx not in bins:
                     bins[col_idx] = np.linspace(vmin, vmax, 30)
 
+                w_sim = sim_weights_dict.get(row_key)
+                if w_sim is None or len(w_sim) != len(sim_scalars):
+                    w_sim = None
+
                 # A. SIM DI PARTENZA
                 if len(sim_scalars) > 0:
                     ax.hist(
                         sim_scalars[:, var_idx],
                         bins=bins[col_idx],
+                        weights=w_sim,
                         alpha=0.5,
                         histtype="step",
                         linewidth=2,
                         density=True,
-                        label="Central SIM",
+                        label="Central SIM" + rw_tag,
                         color="tab:blue",
                     )
 
@@ -402,11 +506,12 @@ def run_validation_sweep_from_dict(
                     ax.hist(
                         pred_scalars[:, var_idx],
                         bins=bins[col_idx],
+                        weights=w_sim if w_sim is not None and len(w_sim) == len(pred_scalars) else None,
                         alpha=0.7,
                         histtype="step",
                         linewidth=2,
                         density=True,
-                        label="Corr. SIM",
+                        label="Corr. SIM" + rw_tag,
                         color="tab:orange",
                     )
 
@@ -460,7 +565,8 @@ def run_validation_sweep_from_dict(
         for ext in ["png", "pdf"]:
             plotname = os.path.join(
                 output_dir,
-                f"fullstat_{fig_name}_sweep_{sweep_var}_SIM_{sim_key_str}.{ext}",
+                f"fullstat_{fig_name}_sweep_{sweep_var}_SIM_{sim_key_str}"
+                f"{'_rw' + reweight if reweight else ''}.{ext}",
             )
             plt.savefig(plotname, dpi=120)
             print(f"Saved validation plot in {plotname}")

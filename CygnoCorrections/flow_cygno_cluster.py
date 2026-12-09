@@ -72,6 +72,24 @@ if __name__ == "__main__":
         type=str,
         help="give the path of a checkpoint.pt file containing a trained model (to start the training from a given point)",
     )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="trained model (.pt) for --test/--validate; default results/<configuration>/saved_states/best_model.pt",
+    )
+    parser.add_argument(
+        "--plotdir",
+        type=str,
+        default=None,
+        help="output directory of the --validate plots; default <model dir>/validation_plots",
+    )
+    parser.add_argument(
+        "--reweight",
+        choices=["xy", "r", "none"],
+        default="xy",
+        help="--validate: reweight SIM to the data position distribution on the image (xy cells, radius r, or none)",
+    )
     args = parser.parse_args()
 
     # loop to read over network condigurations from the yaml file: - one way to do hyperparameter optimization
@@ -107,8 +125,9 @@ if __name__ == "__main__":
         print(f"\nTest the trained model using the saved state in {outputmodel}")
         test_training(model, inputfile)
 
+    evalmodel = args.model if args.model else outputmodel
     if args.test:
-        test_training(outputmodel, inputfile)
+        test_training(evalmodel, inputfile)
 
     if args.validate:
 
@@ -142,8 +161,12 @@ if __name__ == "__main__":
         # -----------------------
         # 2. Load model & plot 10 random clusters (riusa dataset già in memoria)
         # -----------------------
-        print(f"\nLoading model from:\n{outputmodel}")
-        model = test_training(outputmodel, dataset, device=device)
+        val_plotdir = args.plotdir or os.path.join(
+            os.path.dirname(os.path.abspath(evalmodel)), "validation_plots"
+        )
+        print(f"\nLoading model from:\n{evalmodel}")
+        print(f"Validation plots in: {val_plotdir}")
+        model = test_training(evalmodel, dataset, device=device, plotdir=val_plotdir)
         model.eval()
 
         unique_z = sorted(
@@ -169,4 +192,6 @@ if __name__ == "__main__":
                         central_sim_key,
                         sweep_var=var,
                         device=device,
+                        output_dir=val_plotdir,
+                        reweight=None if args.reweight == "none" else args.reweight,
                     )

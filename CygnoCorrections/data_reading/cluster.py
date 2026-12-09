@@ -48,6 +48,22 @@ class Cluster:
         return img
 
 
+def swap_cluster_xy(c):
+    """
+    Scambia x <-> y di un cluster (pixel centrati e centroide), in place.
+    Serve a portare la SIM nel sistema di riferimento dei DATI: l'immagine
+    SIM risulta trasposta rispetto a quella dei dati (verificato con
+    l'occupancy della sorgente collimata, check_cluster_orientation.py).
+    """
+    c.pix[:, [0, 1]] = c.pix[:, [1, 0]]
+    if hasattr(c, "xmean") and hasattr(c, "ymean"):
+        c.xmean, c.ymean = c.ymean, c.xmean
+    # eventuali immagini/scalari gia' in cache non sono piu' validi
+    for k in [k for k in vars(c) if k.startswith("_cached")]:
+        delattr(c, k)
+    return c
+
+
 def select_cluster(c, selection_cfg):
 
     #print (f"Going to make selection on cluster with int = {c.integral}, xmean = {c.xmean}, ymean = {c.ymean}, npix = {c.n_pixels()}, nhits = {c.nhits}")
