@@ -13,6 +13,10 @@ data_inputs:
     # la SIM risulta trasposta rispetto ai dati (x <-> y): la riportiamo nel
     # sistema dei dati al caricamento (vedi check_cluster_orientation.py)
     sim_swap_xy : true
+    # scarta (SIM e DATI) i cluster con piu' di questa frazione di luce in
+    # depositi separati dal principale: nei dati ~7% sono due spot di 55Fe
+    # fusi dalla ricostruzione (SIM ~1.5%). Commentare per non tagliare.
+    max_secondary_fraction : 0.05
     run_filter :
         run_regex     : 'run(\d+)'
         # tieni solo i run >= 43886 (Run4 dopo il cambio di condizioni del gas)

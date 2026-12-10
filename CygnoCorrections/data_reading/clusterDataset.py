@@ -6,17 +6,62 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from data_reading.cluster import swap_cluster_xy
+from data_reading.cluster import swap_cluster_xy, secondary_deposit_fraction
 
 
-def _read_sim_swap_flag(config_file="flow_configuration.yaml"):
+def _read_data_inputs(config_file="flow_configuration.yaml"):
     try:
         import yaml
         with open(config_file) as f:
             cfg = yaml.safe_load(f) or {}
-        return bool((cfg.get("data_inputs") or {}).get("sim_swap_xy", False))
+        return cfg.get("data_inputs") or {}
     except (OSError, ImportError):
-        return False
+        return {}
+
+
+def _read_sim_swap_flag(config_file="flow_configuration.yaml"):
+    return bool(_read_data_inputs(config_file).get("sim_swap_xy", False))
+
+
+def _read_secondary_cut(config_file="flow_configuration.yaml"):
+    v = _read_data_inputs(config_file).get("max_secondary_fraction", None)
+    return None if v is None else float(v)
+
+
+def remove_multideposit_clusters(bundle, max_fraction):
+    """
+    Toglie (in place) dai dizionari SIM e DATA i cluster con piu' di
+    `max_fraction` della luce in depositi separati da quello principale
+    (tipicamente due spot di 55Fe fusi dalla ricostruzione). Stesso criterio
+    per SIM e DATA. Marcato in metadata["multideposit_cut"], cosi' non viene
+    ripetuto se lo stesso bundle serve a piu' dataset (train + val).
+    """
+    meta = bundle.setdefault("metadata", {})
+    done = meta.get("multideposit_cut")
+    if done is not None:
+        if abs(done["max_fraction"] - max_fraction) > 1e-9:
+            raise RuntimeError(
+                f"bundle gia' pulito con max_fraction={done['max_fraction']}, "
+                f"richiesto {max_fraction}: ricarica il pickle"
+            )
+        return done
+    stats = {"max_fraction": float(max_fraction)}
+    for part in ("sim", "data"):
+        n_in = n_out = 0
+        for k in list(bundle[part]):
+            cl = bundle[part][k]
+            kept = [c for c in cl if secondary_deposit_fraction(c)[0] <= max_fraction]
+            n_in += len(cl)
+            n_out += len(kept)
+            bundle[part][k] = kept
+        stats[part] = (n_in, n_out)
+        print(
+            f"[multideposit cut f_sec<={max_fraction}] {part.upper()}: "
+            f"{n_in} -> {n_out} cluster ({100.0 * (n_in - n_out) / max(n_in, 1):.1f}% scartati)",
+            flush=True,
+        )
+    meta["multideposit_cut"] = stats
+    return stats
 
 
 def _split_clusters(clusters, key, split, val_fraction, seed):
@@ -51,6 +96,7 @@ class ConditionalClusterDataset(Dataset):
         radial_bins=None,
         image_center=(1152.0, 1152.0),
         min_clusters_per_bin=8,
+        max_secondary_fraction="config",
     ):
         """
         pkl_file: percorso del .pkl oppure il bundle gia' caricato (dict),
@@ -73,6 +119,11 @@ class ConditionalClusterDataset(Dataset):
                la loss confronta cluster alla stessa posizione sull'immagine
                (necessario per correzioni ottiche che dipendono dal raggio).
                None = nessun vincolo (comportamento storico).
+        max_secondary_fraction: scarta (SIM e DATA) i cluster con piu' di
+               questa frazione di luce in depositi separati dal principale
+               (spot fusi dalla ricostruzione). "config" = legge
+               `max_secondary_fraction` da data_inputs (assente = nessun
+               taglio); None = nessun taglio.
         """
 
         if split not in ("all", "train", "val"):
@@ -103,6 +154,11 @@ class ConditionalClusterDataset(Dataset):
                     n_sw += 1
             meta["sim_xy_swapped"] = True
             print(f"[ConditionalClusterDataset] SIM: scambiati x<->y su {n_sw} cluster")
+
+        if max_secondary_fraction == "config":
+            max_secondary_fraction = _read_secondary_cut()
+        if max_secondary_fraction is not None:
+            remove_multideposit_clusters(dataset_bundle, float(max_secondary_fraction))
 
         self.sim_dict = {
             k: _split_clusters(v, k, split, val_fraction, split_seed)

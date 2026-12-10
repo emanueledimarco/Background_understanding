@@ -820,14 +820,51 @@ class PhysicsTransportModel(nn.Module):
         self.constrained = version not in ("v4", "v4.1", "v4.2")
         if self.constrained:
             self.register_buffer("b_sim_fixed", torch.tensor(float(b_sim if b_sim is not None else 1.0)))
-        self.halo_a_max = 0.3
+        # v4.4: alone limitato (a <= 0.15, 1.5 <= sigma_h <= 10 px). Senza
+        #   limite (v4.2/v4.3) l'alone andava a a=0.30, sigma_h=27 px per
+        #   imitare i cluster dei dati con due spot fusi dalla ricostruzione;
+        #   tolti quelli (max_secondary_fraction), l'eccesso dei dati a 12-26 px
+        #   dal massimo e' ~3-4% della luce.
+        self.halo_bounded = self.constrained and version != "v4.3"
+        self.halo_a_max = 0.15 if self.halo_bounded else 0.3
+        self.halo_sigma_max = 10.0
         self.halo_radius_px = 24
+        if self.halo_bounded:
+            self.register_buffer("halo_bounds", torch.tensor([self.halo_a_max, self.halo_sigma_max]))
+        # v4.5: diffusione trasversa e footprint come nella ricostruzione
+        #   - varianza in piu' su entrambi gli assi Delta_diff = Delta_0 + k z
+        #     (k per condizione del gas, |k| <= 0.5 px^2/cm; Delta_0 globale,
+        #     |Delta_0| <= 8 px^2: parte indipendente da z, GEM/amplificazione).
+        #     Delta > 0 = convoluzione gaussiana (fisica: stessa varianza a tutti
+        #     i cluster, non allunga le tracce in proporzione); Delta < 0 =
+        #     restringimento isotropo con lo stesso ricampionamento dell'ottica.
+        #   - fuori dal footprint SIM originale un pixel sopravvive solo se il
+        #     segnale supera il bordo debole del cluster (5o percentile del
+        #     segnale sul footprint), con fluttuazioni Var = 3.4 S: senza questo
+        #     alone e diffusione accendono tutto lo stamp con luce < 1 conteggio,
+        #     che nei dati non fa parte del cluster ricostruito.
+        self.diffusion = self.halo_bounded and version != "v4.4"
+        self.diff_k_max = 0.5
+        self.diff0_max = 8.0
+        self.footprint_quantile = 0.05
+        self.new_pixel_var = 3.4
+        if self.diffusion:
+            self.register_buffer("diffusion_bounds", torch.tensor([self.diff0_max, self.diff_k_max]))
+            # parte da Delta_0 = +3 px^2: a Delta = 0 il gradiente e' nullo
+            # (relu e nucleo gaussiano con sigma -> 0)
+            self.raw_diff0 = nn.Parameter(torch.tensor(math.atanh(3.0 / self.diff0_max)))
         if self.halo:
-            # inizializzati dal confronto dei profili radiali dati/SIM degli
-            # spot di 55Fe: a ~ 0.12, sigma_h ~ 8 px
-            self.raw_halo_a0 = nn.Parameter(torch.tensor(-0.405))
-            self.raw_halo_a1 = nn.Parameter(torch.tensor(0.0))
-            self.raw_halo_sigma = nn.Parameter(torch.tensor(6.5))
+            if self.halo_bounded:
+                # a ~ 0.06, sigma_h ~ 8 px
+                self.raw_halo_a0 = nn.Parameter(torch.tensor(-0.405))
+                self.raw_halo_a1 = nn.Parameter(torch.tensor(0.0))
+                self.raw_halo_sigma = nn.Parameter(torch.tensor(1.18))
+            else:
+                # inizializzati dal confronto dei profili radiali dati/SIM degli
+                # spot di 55Fe: a ~ 0.12, sigma_h ~ 8 px
+                self.raw_halo_a0 = nn.Parameter(torch.tensor(-0.405))
+                self.raw_halo_a1 = nn.Parameter(torch.tensor(0.0))
+                self.raw_halo_sigma = nn.Parameter(torch.tensor(6.5))
         self.cond_dim = cond_dim
         self.delta_max_px2 = float(delta_max_px2)
         self.sat_delta_max = 0.7 if self.constrained else float(sat_delta_max)
@@ -835,11 +872,11 @@ class PhysicsTransportModel(nn.Module):
         self.cond_encoder = ConditionEncoder(
             sim_dim=sim_dim, data_dim=data_dim, emb_dim=cond_dim
         )
-        # [0: raw log-gain, 1: raw delta saturazione]
+        # [0: raw log-gain, 1: raw delta saturazione, 2 (v4.5): raw k diffusione]
         self.mean_net = nn.Sequential(
             nn.Linear(3 * cond_dim, 128), nn.SiLU(),
             nn.Linear(128, 128), nn.SiLU(),
-            nn.Linear(128, 2),
+            nn.Linear(128, 3 if self.diffusion else 2),
         )
         # dispersione per cluster: [0: log-guadagno, 1 (v4.1): delta saturazione]
         self.std_net = nn.Sequential(
@@ -925,11 +962,70 @@ class PhysicsTransportModel(nn.Module):
         out = out / (s_rad * s_tan).view(B, 1, 1, 1)
         return out, deltas
 
+    def diffusion_delta(self, mu, z_cm):
+        """Varianza aggiunta su entrambi gli assi [px^2] (v4.5)."""
+        k = self.diff_k_max * torch.tanh(mu[:, 2])
+        d0 = self.diff0_max * torch.tanh(self.raw_diff0)
+        return d0 + k * z_cm
+
+    def _apply_diffusion(self, sig, delta):
+        """Delta > 0: convoluzione gaussiana per cluster; Delta < 0: restringimento."""
+        B, _, H, W = sig.shape
+        var_pos = F.relu(delta)
+        sigma = torch.sqrt(var_pos + 1e-6)
+        R = 12
+        t = torch.arange(-R, R + 1, device=sig.device, dtype=sig.dtype)
+        g = torch.exp(-0.5 * (t.view(1, -1) / sigma.view(-1, 1).clamp(min=0.05)) ** 2)
+        g = g / g.sum(-1, keepdim=True)  # [B, 2R+1]
+        x = sig.view(1, B, H, W)
+        x = F.conv2d(x, g.view(B, 1, 1, -1), padding=(0, R), groups=B)
+        x = F.conv2d(x, g.view(B, 1, -1, 1), padding=(R, 0), groups=B)
+        out = x.view(B, 1, H, W)
+        neg = F.relu(-delta)
+        if bool((neg > 0).any()):
+            with torch.no_grad():
+                xm, ym, cxx, cyy, cxy = image_second_moments(out)
+            # stessa varianza tolta su ciascun asse
+            sx = torch.sqrt(((cxx.clamp(min=0.25) - neg) / cxx.clamp(min=0.25)).clamp(0.36, 1.0))
+            sy = torch.sqrt(((cyy.clamp(min=0.25) - neg) / cyy.clamp(min=0.25)).clamp(0.36, 1.0))
+            ix, iy = 1.0 / sx, 1.0 / sy
+            cxn = (2.0 * xm + 1.0) / W - 1.0
+            cyn = (2.0 * ym + 1.0) / H - 1.0
+            zero = torch.zeros_like(ix)
+            theta = torch.stack([torch.stack([ix, zero, cxn * (1 - ix)], -1),
+                                 torch.stack([zero, iy, cyn * (1 - iy)], -1)], dim=1)
+            grid = F.affine_grid(theta, out.shape, align_corners=False)
+            shr = F.grid_sample(out, grid, mode="bilinear", padding_mode="zeros",
+                                align_corners=False) / (sx * sy).view(B, 1, 1, 1)
+            out = torch.where((neg > 0).view(B, 1, 1, 1), shr, out)
+        return out
+
+    def _footprint_gate(self, sig, sig_ref, mask0, noise_scale):
+        """
+        Footprint come nella ricostruzione: dentro il footprint SIM originale
+        restano tutti i pixel; fuori solo quelli col segnale sopra il bordo
+        debole del cluster, con fluttuazioni Var = new_pixel_var * S.
+        """
+        B = sig.shape[0]
+        # soglia: bordo debole del cluster SIM originale (sig_ref = segnale
+        # prima degli operatori), riscalato per il cambio di luce totale
+        flat = torch.where(mask0 > 0, sig_ref, torch.full_like(sig_ref, float("nan"))).view(B, -1)
+        thr = torch.nan_to_num(torch.nanquantile(flat, self.footprint_quantile, dim=1), nan=1.0)
+        scale = sig.sum((1, 2, 3)) / sig_ref.sum((1, 2, 3)).clamp(min=1e-6)
+        thr = (thr * scale).clamp(min=0.5).view(B, 1, 1, 1).detach()
+        new = (mask0 == 0) & (sig > thr)
+        eps = torch.randn_like(sig)
+        extra = noise_scale * torch.sqrt(self.new_pixel_var * sig.clamp(min=0)) * eps
+        return torch.where(mask0 > 0, sig, torch.where(new, sig + extra, torch.zeros_like(sig)))
+
     def halo_params(self, r_px):
         a = self.halo_a_max * torch.sigmoid(
             self.raw_halo_a0 + self.raw_halo_a1 * (r_px / IMAGE_R_NORM) ** 2
         )
-        sigma_h = 1.5 + F.softplus(self.raw_halo_sigma)
+        if self.halo_bounded:
+            sigma_h = 1.5 + (self.halo_sigma_max - 1.5) * torch.sigmoid(self.raw_halo_sigma)
+        else:
+            sigma_h = 1.5 + F.softplus(self.raw_halo_sigma)
         return a, sigma_h
 
     def _apply_halo(self, sig, pos):
@@ -991,7 +1087,11 @@ class PhysicsTransportModel(nn.Module):
         else:
             deltas = torch.zeros((B, 2), device=img.device, dtype=img.dtype)
 
-        # 4. alone ottico (v4.2)
+        # 4. diffusione trasversa (v4.5)
+        if self.diffusion:
+            sig = self._apply_diffusion(sig, self.diffusion_delta(mu, z_cm))
+
+        # 5. alone ottico (v4.2)
         if self.halo:
             sig = self._apply_halo(sig, sim_pos)
 
@@ -1000,7 +1100,11 @@ class PhysicsTransportModel(nn.Module):
             # originale, per il fattore globale appreso
             r_loc = torch.where(sig0 > 0.5, sig / sig0.clamp(min=0.5),
                                 torch.ones_like(sig0)).clamp(0.25, 4.0)
-            pred = F.relu(sig + torch.exp(self.raw_noise_scale) * fluct * torch.sqrt(r_loc))
+            nsc = torch.exp(self.raw_noise_scale)
+            if self.diffusion:
+                mask0 = (img != 0).to(img.dtype)
+                sig = self._footprint_gate(sig, sig0, mask0, nsc)
+            pred = F.relu(sig + nsc * fluct * torch.sqrt(r_loc))
         else:
             pred = sig
 
@@ -1058,6 +1162,10 @@ class PhysicsTransportModel(nn.Module):
         if self.v41:
             txt += (f" σ_δ={self.sat_spread_max * torch.sigmoid(sd[1] - 2.0).item():.3f}"
                     f" noise×{math.exp(self.raw_noise_scale.item()):.3f}")
+        if getattr(self, "diffusion", False):
+            k = self.diff_k_max * math.tanh(mu[2].item())
+            d0 = self.diff0_max * math.tanh(self.raw_diff0.item())
+            txt += f" Δ_diff={d0:+.2f}{k:+.3f}·z ({d0 + k * sim_key[0]:+.1f}px²)"
         if self.halo:
             rr = torch.tensor([0.0, 900.0], device=dev)
             a, sh = self.halo_params(rr)
@@ -1140,6 +1248,10 @@ def checkpoint_model_version(ckpt):
     if isinstance(ckpt, dict) and "model_version" in ckpt:
         return ckpt["model_version"]
     sd = _extract_state_dict(ckpt) if isinstance(ckpt, dict) else {}
+    if "diffusion_bounds" in sd:
+        return "v4.5"
+    if "halo_bounds" in sd:
+        return "v4.4"
     if "b_sim_fixed" in sd:
         return "v4.3"
     if "raw_halo_sigma" in sd:
@@ -1150,16 +1262,16 @@ def checkpoint_model_version(ckpt):
 
 
 def build_model_from_dataset(
-    dataset, device, loader=None, kernel_size=13, cond_dim=64, model_version="v4.3"
+    dataset, device, loader=None, kernel_size=13, cond_dim=64, model_version="v4.5"
 ):
     sim_mean, sim_std, data_mean, data_std = _compute_condition_stats(
         dataset, loader=loader
     )
-    if model_version in ("v4", "v4.1", "v4.2", "v4.3"):
+    if model_version in ("v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5"):
         ds_obj = dataset if not isinstance(dataset, str) else getattr(loader, "dataset", None)
         rho_ref = estimate_rho_ref(ds_obj) if ds_obj is not None else 1.0
         b_sim = None
-        if model_version == "v4.3" and ds_obj is not None:
+        if model_version in ("v4.3", "v4.4", "v4.5") and ds_obj is not None:
             b_sim = estimate_b_sim(ds_obj, rho_ref)
         model = PhysicsTransportModel(
             cond_dim=cond_dim,
@@ -1830,7 +1942,7 @@ def train_model(
     min_clusters_per_condition=200,
     split_seed=12345,
     radial_bins=(0, 300, 500, 650, 800, 2000),
-    model_version="v4.3",
+    model_version="v4.5",
     **kwargs,
 ):
     """

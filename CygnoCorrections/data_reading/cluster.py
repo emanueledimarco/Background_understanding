@@ -242,3 +242,33 @@ def build_dataset_from_files(
         all_clusters.extend(clusters)
 
     return all_clusters
+
+
+def secondary_deposit_fraction(c, size=96, sigma=2.0, thr_abs=4.0, thr_rel=0.08):
+    """
+    Frazione della luce del cluster che sta in depositi SEPARATI da quello
+    principale (es. due spot fusi dalla ricostruzione, pile-up).
+
+    Immagine (carica >=0) smussata con una gaussiana di `sigma` px, soglia
+    max(thr_abs, thr_rel * massimo smussato), componenti 8-connesse: il
+    deposito principale e' la componente con piu' luce. La luce sotto soglia
+    attorno al deposito principale NON conta come secondaria, quindi tracce
+    lunghe e code diffuse restano a ~0.
+    Ritorna (frazione, numero di componenti).
+    """
+    from scipy import ndimage
+
+    img = np.zeros((size, size), np.float32)
+    x = np.round(c.pix[:, 0]).astype(int) + size // 2
+    y = np.round(c.pix[:, 1]).astype(int) + size // 2
+    ok = (x >= 0) & (x < size) & (y >= 0) & (y < size)
+    np.add.at(img, (y[ok], x[ok]), np.clip(c.pix[ok, 2], 0, None))
+    tot = float(img.sum())
+    if tot <= 0:
+        return 0.0, 0
+    sm = ndimage.gaussian_filter(img, sigma)
+    lab, n = ndimage.label(sm > max(thr_abs, thr_rel * float(sm.max())), structure=np.ones((3, 3)))
+    if n <= 1:
+        return 0.0, n
+    light = np.asarray(ndimage.sum(img, lab, index=np.arange(1, n + 1)))
+    return float((light.sum() - light.max()) / tot), n
