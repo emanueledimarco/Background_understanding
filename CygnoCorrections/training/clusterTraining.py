@@ -787,7 +787,7 @@ class PhysicsTransportModel(nn.Module):
 
     def __init__(self, cond_dim=64, sim_dim=3, data_dim=4, delta_max_px2=25.0,
                  sat_delta_max=2.0, rho_ref=1.0, version="v4",
-                 gain_spread_max=None, sat_spread_max=1.0, b_sim=None):
+                 gain_spread_max=None, sat_spread_max=1.0, b_sim=None, sim_D2=None):
         super().__init__()
         # v4  : versione originale (operatori su tutta l'immagine).
         # v4.1: operatori solo sul segnale liscio; le fluttuazioni pixel per
@@ -848,6 +848,28 @@ class PhysicsTransportModel(nn.Module):
         self.diff0_max = 8.0
         self.footprint_quantile = 0.05
         self.new_pixel_var = 3.4
+        # v4.6: spread in z della sorgente e range del fotoelettrone
+        #   - z vero = z + dz per cluster, dz ~ N(0, sigma_z), sigma_z in [0, 10] cm
+        #     (z vero >= 0.5 cm): diffusione sim_D2 * dz su entrambi gli assi
+        #     (sim_D2 = pendenza sigma^2 vs z della SIM) e assorbimento
+        #     exp(-dz / lambda). Nei dati la varianza fra cluster della larghezza
+        #     ha un eccesso ~costante in z, equivalente a sigma_z ~ 7-9 cm.
+        #   - range del fotoelettrone: la SIM e' a 1 atm (20 C), i dati a
+        #     P = 0.90-0.92 bar -> tracce piu' lunghe di s = rho_SIM / rho_dati
+        #     (x un fattore globale appreso entro +-15%, composizione del gas).
+        #     La parte anisotropa (lam_max - lam_min) scala come s^2, lungo l'asse
+        #     principale del cluster, SOLO per cluster corti (lunghezza rms
+        #     anisotropa <= 6 px pieno, >= 12 px nullo): le tracce lunghe che
+        #     attraversano il volume non vengono allungate.
+        self.zspread = self.diffusion and version != "v4.5"
+        self.sigma_z_max = 10.0
+        self.range_extra_max = 0.14
+        self.range_gate_px = (6.0, 12.0)
+        self.P_sim_bar, self.T_sim_C = 1.01325, 20.0
+        if self.zspread:
+            self.register_buffer("sim_D2", torch.tensor(float(sim_D2 if sim_D2 is not None else 0.7)))
+            self.raw_sigma_z = nn.Parameter(torch.tensor(math.log(0.3 / 0.7)))  # 3 cm
+            self.raw_range = nn.Parameter(torch.tensor(0.0))
         if self.diffusion:
             self.register_buffer("diffusion_bounds", torch.tensor([self.diff0_max, self.diff_k_max]))
             # parte da Delta_0 = +3 px^2: a Delta = 0 il gradiente e' nullo
@@ -1000,6 +1022,42 @@ class PhysicsTransportModel(nn.Module):
             out = torch.where((neg > 0).view(B, 1, 1, 1), shr, out)
         return out
 
+    def range_scale(self, data_cond):
+        """Allungamento del range del fotoelettrone dati/SIM (v4.6)."""
+        P = data_cond[:, 1].clamp(min=0.5)
+        T = data_cond[:, 2]
+        s_rho = (self.P_sim_bar / P) * (T + 273.15) / (self.T_sim_C + 273.15)
+        return s_rho * torch.exp(self.range_extra_max * torch.tanh(self.raw_range))
+
+    def _apply_range(self, sig, scale):
+        """Scala la parte anisotropa (traccia del fotoelettrone) dei cluster corti."""
+        B, _, H, W = sig.shape
+        with torch.no_grad():
+            xm, ym, cxx, cyy, cxy = image_second_moments(sig)
+            tr = 0.5 * (cxx + cyy)
+            dd = torch.sqrt((0.5 * (cxx - cyy)) ** 2 + cxy ** 2)
+            l_max, l_min = tr + dd, (tr - dd).clamp(min=0.25)
+            anis = (l_max - l_min).clamp(min=0.0)
+            th = 0.5 * torch.atan2(2 * cxy, cxx - cyy)
+            c, s = torch.cos(th), torch.sin(th)
+            g0, g1 = self.range_gate_px
+            gate = ((g1 - torch.sqrt(anis)) / (g1 - g0)).clamp(0.0, 1.0)
+        d_major = gate * (scale * scale - 1.0) * anis
+        s1 = torch.sqrt(((l_max.clamp(min=0.25) + d_major) / l_max.clamp(min=0.25)).clamp(0.36, 2.25))
+        i1 = 1.0 / s1
+        one = torch.ones_like(i1)
+        m11 = i1 * c * c + s * s
+        m22 = i1 * s * s + c * c
+        m12 = (i1 - one) * c * s
+        cxn = (2.0 * xm + 1.0) / W - 1.0
+        cyn = (2.0 * ym + 1.0) / H - 1.0
+        tx = cxn - (m11 * cxn + m12 * cyn)
+        ty = cyn - (m12 * cxn + m22 * cyn)
+        theta = torch.stack([torch.stack([m11, m12, tx], -1), torch.stack([m12, m22, ty], -1)], dim=1)
+        grid = F.affine_grid(theta, list(sig.shape), align_corners=False)
+        out = F.grid_sample(sig, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        return out / s1.view(B, 1, 1, 1)
+
     def _footprint_gate(self, sig, sig_ref, mask0, noise_scale):
         """
         Footprint come nella ricostruzione: dentro il footprint SIM originale
@@ -1045,7 +1103,7 @@ class PhysicsTransportModel(nn.Module):
         return (1.0 - a) * sig + a * blur
 
     def _apply_transport(self, img, sim_cond, h_z, h_sim, h_data, sim_pos=None,
-                         deterministic=False):
+                         deterministic=False, data_cond=None):
         B = img.shape[0]
         img_pos = F.relu(img)
         feat = torch.cat([h_z, h_sim, h_data], dim=-1)
@@ -1081,17 +1139,37 @@ class PhysicsTransportModel(nn.Module):
         gain = torch.exp(log_gain)
         sig = sig * gain.view(B, 1, 1, 1)
 
-        # 3. ottica (solo se la posizione e' nota)
+        def _gas_effects(sig):
+            # range del fotoelettrone (v4.6), poi diffusione trasversa (v4.5)
+            # + spread in z della sorgente (v4.6)
+            if self.zspread and data_cond is not None:
+                sig = self._apply_range(sig, self.range_scale(data_cond))
+            if self.diffusion:
+                d_var = self.diffusion_delta(mu, z_cm)
+                if self.zspread:
+                    sigma_z = self.sigma_z_max * torch.sigmoid(self.raw_sigma_z)
+                    dz = torch.maximum(sigma_z * _noise(), 0.5 - z_cm)
+                    d_var = d_var + self.sim_D2 * dz
+                    lam_cm = (sim_cond[:, 2] / 10.0).clamp(min=10.0)
+                    sig = sig * torch.exp(-dz / lam_cm).view(B, 1, 1, 1)
+                sig = self._apply_diffusion(sig, d_var)
+            return sig
+
+        # 3. v4.6: effetti nel gas (range, diffusione) PRIMA dell'ottica
+        if self.zspread:
+            sig = _gas_effects(sig)
+
+        # 4. ottica (solo se la posizione e' nota)
         if sim_pos is not None:
             sig, deltas = self._apply_optics(sig, sim_pos, z_cm)
         else:
             deltas = torch.zeros((B, 2), device=img.device, dtype=img.dtype)
 
-        # 4. diffusione trasversa (v4.5)
-        if self.diffusion:
-            sig = self._apply_diffusion(sig, self.diffusion_delta(mu, z_cm))
+        # 5. v4.5: diffusione dopo l'ottica (ordine storico, per i checkpoint v4.5)
+        if self.diffusion and not self.zspread:
+            sig = _gas_effects(sig)
 
-        # 5. alone ottico (v4.2)
+        # 6. alone ottico (v4.2)
         if self.halo:
             sig = self._apply_halo(sig, sim_pos)
 
@@ -1114,7 +1192,7 @@ class PhysicsTransportModel(nn.Module):
                 compute_identity=False, sim_pos=None):
         h_z, h_sim, h_data = self.cond_encoder(sim_cond, data_cond)
         pred, gain, deltas, sat_delta = self._apply_transport(
-            sim_img, sim_cond, h_z, h_sim, h_data, sim_pos=sim_pos
+            sim_img, sim_cond, h_z, h_sim, h_data, sim_pos=sim_pos, data_cond=data_cond
         )
         return {
             "pred_images": pred,
@@ -1166,6 +1244,10 @@ class PhysicsTransportModel(nn.Module):
             k = self.diff_k_max * math.tanh(mu[2].item())
             d0 = self.diff0_max * math.tanh(self.raw_diff0.item())
             txt += f" Δ_diff={d0:+.2f}{k:+.3f}·z ({d0 + k * sim_key[0]:+.1f}px²)"
+        if getattr(self, "zspread", False):
+            sz = self.sigma_z_max * torch.sigmoid(self.raw_sigma_z).item()
+            rs = self.range_scale(dc)[0].item()
+            txt += f" σ_z={sz:.2f}cm range×{rs:.3f}"
         if self.halo:
             rr = torch.tensor([0.0, 900.0], device=dev)
             a, sh = self.halo_params(rr)
@@ -1244,10 +1326,44 @@ def estimate_b_sim(dataset, rho_ref, n_per_key=120, max_keys=80, seed=0,
     return best[0]
 
 
+def estimate_sim_D2(dataset, n_per_key=150, max_keys=80, seed=0):
+    """
+    Pendenza della varianza trasversa (autovalore minore, per asse) con z nella
+    SIM [px^2/cm]: mediana per chiave, retta in z per ogni (alpha, lambda),
+    media delle pendenze.
+    """
+    sim_dict = getattr(dataset, "sim_dict", None)
+    if not sim_dict:
+        return 0.7
+    rng = np.random.RandomState(seed)
+    keys = [k for k in sim_dict if sim_dict[k]]
+    if len(keys) > max_keys:
+        keys = [keys[i] for i in rng.choice(len(keys), max_keys, replace=False)]
+    groups = {}
+    for k in keys:
+        cl = sim_dict[k]
+        idx = rng.choice(len(cl), min(n_per_key, len(cl)), replace=False)
+        img = torch.stack([torch.as_tensor(np.asarray(cl[i].to_image(64), dtype=np.float32))
+                           for i in idx]).unsqueeze(1)
+        _, _, cxx, cyy, cxy = image_second_moments(F.relu(img))
+        tr, dd = 0.5 * (cxx + cyy), torch.sqrt((0.5 * (cxx - cyy)) ** 2 + cxy ** 2)
+        groups.setdefault(tuple(k[1:]), []).append((float(k[0]), float(torch.median(tr - dd))))
+    slopes = []
+    for rows in groups.values():
+        zs = np.array([r[0] for r in rows])
+        if len(np.unique(zs)) >= 2:
+            slopes.append(np.polyfit(zs, [r[1] for r in rows], 1)[0])
+    D2 = float(np.mean(slopes)) if slopes else 0.7
+    print(f"D^2 della SIM: {D2:.3f} px^2/cm per asse ({len(slopes)} gruppi (alpha, lambda))")
+    return D2
+
+
 def checkpoint_model_version(ckpt):
     if isinstance(ckpt, dict) and "model_version" in ckpt:
         return ckpt["model_version"]
     sd = _extract_state_dict(ckpt) if isinstance(ckpt, dict) else {}
+    if "sim_D2" in sd:
+        return "v4.6"
     if "diffusion_bounds" in sd:
         return "v4.5"
     if "halo_bounds" in sd:
@@ -1262,17 +1378,20 @@ def checkpoint_model_version(ckpt):
 
 
 def build_model_from_dataset(
-    dataset, device, loader=None, kernel_size=13, cond_dim=64, model_version="v4.5"
+    dataset, device, loader=None, kernel_size=13, cond_dim=64, model_version="v4.6"
 ):
     sim_mean, sim_std, data_mean, data_std = _compute_condition_stats(
         dataset, loader=loader
     )
-    if model_version in ("v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5"):
+    if model_version in ("v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6"):
         ds_obj = dataset if not isinstance(dataset, str) else getattr(loader, "dataset", None)
         rho_ref = estimate_rho_ref(ds_obj) if ds_obj is not None else 1.0
         b_sim = None
-        if model_version in ("v4.3", "v4.4", "v4.5") and ds_obj is not None:
+        if model_version in ("v4.3", "v4.4", "v4.5", "v4.6") and ds_obj is not None:
             b_sim = estimate_b_sim(ds_obj, rho_ref)
+        sim_D2 = None
+        if model_version == "v4.6" and ds_obj is not None:
+            sim_D2 = estimate_sim_D2(ds_obj)
         model = PhysicsTransportModel(
             cond_dim=cond_dim,
             sim_dim=len(sim_mean),
@@ -1280,6 +1399,7 @@ def build_model_from_dataset(
             rho_ref=rho_ref,
             version=model_version,
             b_sim=b_sim,
+            sim_D2=sim_D2,
         ).to(device)
     else:
         model = LocalDetectorTransportModel(
@@ -1942,7 +2062,7 @@ def train_model(
     min_clusters_per_condition=200,
     split_seed=12345,
     radial_bins=(0, 300, 500, 650, 800, 2000),
-    model_version="v4.5",
+    model_version="v4.6",
     **kwargs,
 ):
     """
