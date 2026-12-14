@@ -121,7 +121,8 @@ def _transport_clusters_to_scalars(
         imgs = torch.stack(
             [_get_cached_cluster_image(c, 64) for c in chunk], dim=0
         ).unsqueeze(1)
-        s_img = F.relu(imgs.to(device))
+        s_raw = imgs.to(device)
+        s_img = F.relu(s_raw)
         s_cond = sim_cond_base.expand(m, -1)
         d_cond = data_cond_base.expand(m, -1)
 
@@ -129,7 +130,7 @@ def _transport_clusters_to_scalars(
         s_pos = torch.tensor(
             [_cluster_position(c) for c in chunk], dtype=torch.float32, device=device
         )
-        out = model(s_img, s_cond, d_cond, s_scal, sim_pos=s_pos)
+        out = model(s_raw, s_cond, d_cond, s_scal, sim_pos=s_pos)
         pred_img = F.relu(out["pred_images"])
         p_scal = compute_physical_scalars_from_image(pred_img)
 
@@ -292,12 +293,13 @@ def run_validation_sweep_from_dict(
 
             if has_sim:
                 torch_sim_mask = torch.from_numpy(sim_mask)
-                matched_sim = F.relu(
-                    batch["sim_images"][torch_sim_mask].to(device)
-                )
+                matched_sim_raw = batch["sim_images"][torch_sim_mask].to(device)
+                matched_sim = F.relu(matched_sim_raw)
                 matched_cond = s_cond_2d[torch_sim_mask].to(device)
                 B_s, N_s, H_s, W_s = matched_sim.shape
                 sim_flat = matched_sim.view(B_s * N_s, 1, H_s, W_s)
+                # al modello la SIM grezza (v4.7 usa i pixel <= 0 del pedestal)
+                sim_flat_raw = matched_sim_raw.view(B_s * N_s, 1, H_s, W_s)
                 sim_cond_flat = matched_cond.repeat_interleave(N_s, dim=0)
                 sim_scalars_flat = compute_physical_scalars_from_image(sim_flat)
                 sim_pos_flat = (
@@ -356,7 +358,7 @@ def run_validation_sweep_from_dict(
                     ).expand(B_s * N_s, -1)
 
                     out = model(
-                        sim_flat,
+                        sim_flat_raw,
                         sim_cond_flat,
                         target_cond_flat,
                         sim_scalars_flat,

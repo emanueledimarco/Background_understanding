@@ -811,7 +811,12 @@ class PhysicsTransportModel(nn.Module):
         # Non dipende dalle condizioni del gas ne' da z: e' ottica. Aggiunge la
         # stessa varianza a tutti i cluster (non allunga le tracce lunghe in
         # proporzione) e conserva luce e baricentro.
-        self.halo = version not in ("v4", "v4.1")
+        # v4.7: niente alone. I toy hanno mostrato che alone (a=0.15, sigma 10 px)
+        #   e Delta_0 < 0 si compensano sui 55Fe ma estrapolano male con la
+        #   densita': allargano troppo i depositi densi e tolgono luce a quelli
+        #   deboli. Nei dati ripuliti i profili radiali medi non mostrano alone.
+        self.v47 = version not in ("v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6")
+        self.halo = version not in ("v4", "v4.1") and not self.v47
         # v4.3: saturazione e guadagno vincolati fisicamente
         #   - scala della saturazione della SIM b_sim fissata dalla SIM stessa
         #     (dipendenza da z dell'integrale, vedi estimate_b_sim)
@@ -872,9 +877,23 @@ class PhysicsTransportModel(nn.Module):
             self.raw_range = nn.Parameter(torch.tensor(0.0))
         if self.diffusion:
             self.register_buffer("diffusion_bounds", torch.tensor([self.diff0_max, self.diff_k_max]))
+        # v4.7: immagini SIM grezze in ingresso (con i pixel <= 0 del pedestal):
+        #   con la relu prima del modello il pedestal rettificato (~sigma/sqrt(2 pi)
+        #   ~ 1.4 conteggi/pixel) finiva nel segnale liscio S e gli operatori lo
+        #   spostavano: dominante per tracce deboli (toy MIP). Footprint con soglia
+        #   ASSOLUTA come la ricostruzione (S > fp_threshold, dilatato di
+        #   fp_dilate px), non relativa al cluster; pixel nuovi con rumore
+        #   Var = new_pixel_var * S + pedestal^2.
+        self.raw_input = self.v47
+        self.fp_threshold = 1.5
+        self.fp_dilate = 5
+        self.pedestal_sigma = 3.6
+        if self.diffusion:
             # parte da Delta_0 = +3 px^2: a Delta = 0 il gradiente e' nullo
             # (relu e nucleo gaussiano con sigma -> 0)
             self.raw_diff0 = nn.Parameter(torch.tensor(math.atanh(3.0 / self.diff0_max)))
+        if self.v47:
+            self.register_buffer("v47_footprint", torch.tensor([self.fp_threshold, float(self.fp_dilate), self.pedestal_sigma]))
         if self.halo:
             if self.halo_bounded:
                 # a ~ 0.06, sigma_h ~ 8 px
@@ -1058,6 +1077,28 @@ class PhysicsTransportModel(nn.Module):
         out = F.grid_sample(sig, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
         return out / s1.view(B, 1, 1, 1)
 
+    def _footprint_gate_abs(self, sig, sig0, mask0, noise_scale):
+        """
+        v4.7: footprint come nella ricostruzione, con soglia assoluta: restano i
+        pixel del footprint SIM originale e quelli entro fp_dilate px da un
+        pixel con segnale > fp_threshold; i pixel nuovi hanno rumore di
+        pedestal e statistico. Lo stesso criterio vale per cluster deboli e densi.
+        """
+        k = 2 * self.fp_dilate + 1
+
+        def _near(x):
+            above = (x > self.fp_threshold).to(x.dtype)
+            return F.max_pool2d(above, kernel_size=k, stride=1, padding=self.fp_dilate) > 0
+
+        # solo i pixel che entrano nel footprint PER EFFETTO della correzione:
+        # la regola soddisfatta dopo gli operatori ma non prima (identita' -> nessun
+        # pixel nuovo, anche se il footprint SIM non coincide con la regola)
+        new = (mask0 == 0) & _near(sig) & ~_near(sig0)
+        eps = torch.randn_like(sig)
+        noise = torch.sqrt(self.new_pixel_var * noise_scale ** 2 * sig.clamp(min=0) + self.pedestal_sigma ** 2) * eps
+        out = torch.where(mask0 > 0, sig, torch.where(new, sig + noise, torch.zeros_like(sig)))
+        return out, (mask0 > 0) | new
+
     def _footprint_gate(self, sig, sig_ref, mask0, noise_scale):
         """
         Footprint come nella ricostruzione: dentro il footprint SIM originale
@@ -1105,6 +1146,8 @@ class PhysicsTransportModel(nn.Module):
     def _apply_transport(self, img, sim_cond, h_z, h_sim, h_data, sim_pos=None,
                          deterministic=False, data_cond=None):
         B = img.shape[0]
+        if not getattr(self, "raw_input", False):
+            img = F.relu(img)  # comportamento storico (v4-v4.6): ingresso rettificato
         img_pos = F.relu(img)
         feat = torch.cat([h_z, h_sim, h_data], dim=-1)
         mu = self.mean_net(feat)
@@ -1179,10 +1222,15 @@ class PhysicsTransportModel(nn.Module):
             r_loc = torch.where(sig0 > 0.5, sig / sig0.clamp(min=0.5),
                                 torch.ones_like(sig0)).clamp(0.25, 4.0)
             nsc = torch.exp(self.raw_noise_scale)
-            if self.diffusion:
+            if self.v47:
                 mask0 = (img != 0).to(img.dtype)
-                sig = self._footprint_gate(sig, sig0, mask0, nsc)
-            pred = F.relu(sig + nsc * fluct * torch.sqrt(r_loc))
+                sig, fp = self._footprint_gate_abs(sig, sig0, mask0, nsc)
+                pred = F.relu(torch.where(fp, sig + nsc * fluct * torch.sqrt(r_loc), torch.zeros_like(sig)))
+            else:
+                if self.diffusion:
+                    mask0 = (img != 0).to(img.dtype)
+                    sig = self._footprint_gate(sig, sig0, mask0, nsc)
+                pred = F.relu(sig + nsc * fluct * torch.sqrt(r_loc))
         else:
             pred = sig
 
@@ -1198,7 +1246,7 @@ class PhysicsTransportModel(nn.Module):
             "pred_images": pred,
             # SIM -> SIM e' l'identita' per costruzione: niente loss di identita'
             "pred_identity": None,
-            "delta_h": pred - sim_img,
+            "delta_h": pred - F.relu(sim_img),
             "gain": gain,
             "psf_kernel": None,
             "optics_deltas": deltas,
@@ -1362,6 +1410,8 @@ def checkpoint_model_version(ckpt):
     if isinstance(ckpt, dict) and "model_version" in ckpt:
         return ckpt["model_version"]
     sd = _extract_state_dict(ckpt) if isinstance(ckpt, dict) else {}
+    if "v47_footprint" in sd:
+        return "v4.7"
     if "sim_D2" in sd:
         return "v4.6"
     if "diffusion_bounds" in sd:
@@ -1378,19 +1428,19 @@ def checkpoint_model_version(ckpt):
 
 
 def build_model_from_dataset(
-    dataset, device, loader=None, kernel_size=13, cond_dim=64, model_version="v4.6"
+    dataset, device, loader=None, kernel_size=13, cond_dim=64, model_version="v4.7"
 ):
     sim_mean, sim_std, data_mean, data_std = _compute_condition_stats(
         dataset, loader=loader
     )
-    if model_version in ("v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6"):
+    if model_version in ("v4", "v4.1", "v4.2", "v4.3", "v4.4", "v4.5", "v4.6", "v4.7"):
         ds_obj = dataset if not isinstance(dataset, str) else getattr(loader, "dataset", None)
         rho_ref = estimate_rho_ref(ds_obj) if ds_obj is not None else 1.0
         b_sim = None
-        if model_version in ("v4.3", "v4.4", "v4.5", "v4.6") and ds_obj is not None:
+        if model_version in ("v4.3", "v4.4", "v4.5", "v4.6", "v4.7") and ds_obj is not None:
             b_sim = estimate_b_sim(ds_obj, rho_ref)
         sim_D2 = None
-        if model_version == "v4.6" and ds_obj is not None:
+        if model_version in ("v4.6", "v4.7") and ds_obj is not None:
             sim_D2 = estimate_sim_D2(ds_obj)
         model = PhysicsTransportModel(
             cond_dim=cond_dim,
@@ -1639,7 +1689,8 @@ def compute_cygno_loss(
 # =====================================================================
 
 def _prepare_batch(batch, device):
-    sim_images = F.relu(batch["sim_images"]).to(device)
+    # SIM grezza (pixel <= 0 inclusi): il modello rettifica da se' se serve
+    sim_images = batch["sim_images"].to(device)
     data_images = F.relu(batch["data_images"]).to(device)
     sim_cond = batch["sim_cond"].to(device)
     data_cond = batch["data_cond"].to(device)
@@ -1872,7 +1923,7 @@ def plot_10_clusters_comparison(
     samples = []
     with torch.no_grad():
         for batch in test_loader:
-            sim_images = F.relu(batch["sim_images"]).to(device)
+            sim_images = batch["sim_images"].to(device)
             data_images = F.relu(batch["data_images"]).to(device)
             sim_cond = batch["sim_cond"].to(device)
             data_cond = batch["data_cond"].to(device)
@@ -1894,7 +1945,7 @@ def plot_10_clusters_comparison(
 
                 samples.append(
                     (
-                        sim_images[b, 0].cpu(),
+                        F.relu(sim_images[b, 0]).cpu(),
                         pred_img[0, 0].cpu(),
                         data_images[b, 0].cpu(),
                         s_c_1d.cpu().numpy(),
@@ -2062,7 +2113,7 @@ def train_model(
     min_clusters_per_condition=200,
     split_seed=12345,
     radial_bins=(0, 300, 500, 650, 800, 2000),
-    model_version="v4.6",
+    model_version="v4.7",
     **kwargs,
 ):
     """
