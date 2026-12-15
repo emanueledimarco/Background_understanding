@@ -39,7 +39,7 @@ def correct(imgs, z):
     sc = torch.tensor([[z, *SIM_KEY]] * B); dc = torch.tensor([[z, *DATA_KEY]] * B)
     pos = torch.tensor([[1152.0 + R_POS, 1152.0]] * B)
     with torch.no_grad():
-        out = model(F.relu(x), sc, dc, torch.zeros(B, 1), sim_pos=pos)
+        out = model(x, sc, dc, torch.zeros(B, 1), sim_pos=pos)  # SIM grezza: v4.7 usa i pixel <= 0; le versioni precedenti rettificano da sole
     return F.relu(out["pred_images"])[:, 0].numpy()
 
 def axis_stats(img, axis=None):
@@ -82,5 +82,6 @@ for name, case in CASES:
           f"rms wid {results[name]['wid0']:5.2f} {results[name]['d_wid']:+5.2f} (Δσ² {results[name]['d_wid2']:+5.1f} px²)  "
           f"estensione 2-98% {results[name]['ext0']:6.1f} {results[name]['d_ext']:+5.2f} ± {results[name]['d_ext_sd']:.2f} px", flush=True)
 np.save("results/toy_tests/store.npy", {k: (v[0], v[1]) for k, v in store.items()}, allow_pickle=True)
-json.dump(results, open("results/toy_tests/results.json", "w"), indent=1, default=float)
-import pickle; pickle.dump(store, open("/private/tmp/claude-501/s/435577563897/scratchpad/toy_store.pkl", "wb"))
+TAG = checkpoint_model_version(ck).replace(".", "")
+json.dump(results, open(f"results/toy_tests/results_{TAG}.json", "w"), indent=1, default=float)
+import pickle; pickle.dump(store, open(f"results/toy_tests/toy_store_{TAG}.pkl", "wb"))
