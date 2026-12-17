@@ -400,7 +400,7 @@ if __name__ == "__main__":
         )
 
         for a, alpha, l, Lambda in batch:
-            print(f"\n---> Preparazione per (alpha={alpha:.3f}, Lambda={Lambda:.0f})")
+            print(f"\n---> Preparazione per (alpha={alpha:.4f}, Lambda={Lambda:.0f})")
             con_file_name = f"{jobdir}/conf_{a}-{l}.txt"
             os.system(f"cp {args.srcdir}/{args.config} {con_file_name}")
 
@@ -417,7 +417,7 @@ if __name__ == "__main__":
             replaceParam(
                 con_file_name,
                 "'alpha_G'               : 0.0209",
-                f"'alpha_G'               : {alpha:.3f}",
+                f"'alpha_G'               : {alpha:.4f}",
             )
 
             ijobdir = f"{jobdir}/digi_{a}-{l}"
