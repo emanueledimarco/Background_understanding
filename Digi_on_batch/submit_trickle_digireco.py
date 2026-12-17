@@ -61,7 +61,8 @@ def makeInputList(inputdir):
     wget_cmds = []
     for file in Path(inputdir).glob("*.root"):
         if file.is_file():
-            wget_cmds.append(f"wget {full_url}/{file.name}")
+            # (nome del file di input, comando wget)
+            wget_cmds.append((file.name, f"wget {full_url}/{file.name}"))
     return wget_cmds
 
 
@@ -70,7 +71,9 @@ def makePreSign(jobdir, jobnumber, outfile, options):
     cosi' che il job possa risolverlo (ottenendo un URL valido) al momento dell'upload,
     anche se e' passato piu' tempo della durata del presign originale."""
     BUCKET = options.bucket
-    TAG = f"{options.storagedir}/{Path(jobdir).name}/job_{jobnumber}"
+    # Tutti gli output di una configurazione (digi_a-l) nella stessa directory:
+    # il nome del file (outfile) distingue i diversi input
+    TAG = f"{options.storagedir}/{Path(jobdir).name}"
     FILETOKEN = "/tmp/token"
     presign_json = f"{jobdir}/presign_job{jobnumber}.json"
 
@@ -424,9 +427,11 @@ if __name__ == "__main__":
             reco_cmd = f"\npython3 reconstruction.py configFile_MC.txt --pdir plots --max-entries -1 -j{args.threads} -r 1 -t ./ \n"
             
             srcfiles = []
-            for iw, wget in enumerate(input_wget_cmds):
+            for iw, (input_name, wget) in enumerate(input_wget_cmds):
                 job_file_name = f"{ijobdir}/job_{a}-{l}_job{iw}.sh"
-                outfile_prefix = "reco_run00001_3D"
+                reco_default_out = "reco_run00001_3D.root"
+                # nome dell'output che ricorda l'input, es. pippo.root -> reco_pippo_3D.root
+                outfile_name = f"reco_{Path(input_name).stem}_3D.root"
 
                 with open(job_file_name, "w") as tmp_file:
                     tmp_filecont = jobstring
@@ -434,15 +439,14 @@ if __name__ == "__main__":
                     tmp_filecont += digi_cmd
                     tmp_filecont += f'\necho "DIGITIZATION DONE. NOW RUNNING RECONSTRUCTION..."'
                     tmp_filecont += reco_cmd
+                    tmp_filecont += f"\nmv -f {reco_default_out} {outfile_name}"
                     tmp_filecont += resolvePreSignCmd(f"presign_job{iw}.json")
                     tmp_filecont += f"\n./s3upload_put.py presign_job{iw}.json"
                     tmp_filecont += "\necho DONE.\n"
                     tmp_file.write(tmp_filecont)
 
                 # Genera il file presign FRESCO immediatamente prima del submit
-                makePreSign(
-                    ijobdir, iw, f"{outfile_prefix}.root", args
-                )
+                makePreSign(ijobdir, iw, outfile_name, args)
                 srcfiles.append(job_file_name)
 
             # Crea il file submit.condor per questo blocco specifico
