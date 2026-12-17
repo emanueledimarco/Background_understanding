@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 
 ENDPOINT_URL = "https://s3.cr.cnaf.infn.it:7480/"
+# Servizio che registra i presign su SQL e li "risolve" (rinnova) al momento dell'upload
+PRESIGN_SERVICE_URL = "https://notebook.cygno.cloud.infn.it/presigned.php"
 
 jobstring = """#!/bin/bash
 ulimit -c 0 -S
@@ -64,16 +66,68 @@ def makeInputList(inputdir):
 
 
 def makePreSign(jobdir, jobnumber, outfile, options):
-    """Genera e/o aggiorna in tempo reale il file presign.json prima della sottomissione."""
+    """Genera il file presign_jobN.json e lo registra sul servizio presigned.php,
+    cosi' che il job possa risolverlo (ottenendo un URL valido) al momento dell'upload,
+    anche se e' passato piu' tempo della durata del presign originale."""
     BUCKET = options.bucket
     TAG = f"{options.storagedir}/{Path(jobdir).name}/job_{jobnumber}"
     FILETOKEN = "/tmp/token"
+    presign_json = f"{jobdir}/presign_job{jobnumber}.json"
 
-    cmd = f"/cvmfs/sft-cygno.infn.it/config/lib/presigned.py -u {ENDPOINT_URL} -b {BUCKET} -t {TAG} {outfile} -f {FILETOKEN} > {jobdir}/presign_job{jobnumber}.json"
-    print(
-        f"  [PRESIGN] Rigenerazione URL presigned per job_{jobnumber}..."
+    print(f"  [PRESIGN] Generazione URL presigned per job_{jobnumber}...")
+    cmd = [
+        "/cvmfs/sft-cygno.infn.it/config/lib/presigned.py",
+        "-u", ENDPOINT_URL,
+        "-b", BUCKET,
+        "-t", TAG,
+        outfile,
+        "-f", FILETOKEN,
+    ]
+    with open(presign_json, "w") as fout:
+        res = subprocess.run(cmd, stdout=fout, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"ERROR: presigned.py fallito per job_{jobnumber}:\n{res.stderr}"
+        )
+
+    # Registra il presign su SQL tramite il servizio php
+    if options.dry_run:
+        print(f"  [PRESIGN] (dry-run) non registro {presign_json}")
+        return
+    print(f"  [PRESIGN] Registrazione di {presign_json} su {PRESIGN_SERVICE_URL}")
+    reg = subprocess.run(
+        [
+            "curl", "-fsS", "-X", "POST", PRESIGN_SERVICE_URL,
+            "-F", "action=register",
+            "-F", "method=PUT",
+            "-F", f"file=@{presign_json}",
+        ],
+        capture_output=True,
+        text=True,
     )
-    os.system(cmd)
+    if reg.returncode != 0:
+        raise RuntimeError(
+            f"ERROR: registrazione del presign fallita per job_{jobnumber}:\n{reg.stderr}"
+        )
+    if reg.stdout.strip():
+        print(f"  [PRESIGN] {reg.stdout.strip()}")
+
+
+def resolvePreSignCmd(jsonname):
+    """Comandi da eseguire nel job, prima dell'upload: chiede al servizio php
+    un presign valido. Se la risoluzione fallisce si tiene il json originale
+    (che puo' essere ancora valido) invece di far morire il job per via di set -e."""
+    tmpname = f"{jsonname}.resolved"
+    return (
+        f"\nif curl -fsS -X POST '{PRESIGN_SERVICE_URL}' -F 'action=resolve' "
+        f"-F 'file=@{jsonname}' -o {tmpname}; then"
+        f"\n    mv -f {tmpname} {jsonname}"
+        f"\n    echo \"presign {jsonname} risolto\""
+        f"\nelse"
+        f"\n    echo \"WARNING: resolve del presign fallito, uso il json originale\""
+        f"\n    rm -f {tmpname}"
+        f"\nfi"
+    )
 
 
 def makeCondorFile(condor_file_name, jobdir, srcFiles, cfgFile, options):
@@ -379,7 +433,8 @@ if __name__ == "__main__":
                     tmp_filecont += f"\n{wget}"
                     tmp_filecont += digi_cmd
                     tmp_filecont += f'\necho "DIGITIZATION DONE. NOW RUNNING RECONSTRUCTION..."'
-                    tmp_filecont += reco_cmd                    
+                    tmp_filecont += reco_cmd
+                    tmp_filecont += resolvePreSignCmd(f"presign_job{iw}.json")
                     tmp_filecont += f"\n./s3upload_put.py presign_job{iw}.json"
                     tmp_filecont += "\necho DONE.\n"
                     tmp_file.write(tmp_filecont)
