@@ -134,19 +134,73 @@ def makePreSign(jobdir, presign_json, outfile, options):
         )
 
 
-def makePreSignsForInput(jobdir, iw, input_name, options):
-    """Il numero di spezzoni prodotti dalla digitizzazione si conosce solo sul WN,
-    quindi si preparano i presign per i run 1..max_chunks in jobdir/presign_job{iw}/.
-    Quelli non usati semplicemente scadono."""
+def countGeantEvents(path, tree_name):
+    """Numero di entries del TTree GEANT (es. nTuple) nel file di input.
+    Prova con uproot, poi con PyROOT. Restituisce None se non riesce."""
+    try:
+        import uproot
+
+        with uproot.open(path) as f:
+            return int(f[tree_name].num_entries)
+    except ImportError:
+        pass
+    except Exception as e:
+        print(f"  [WARNING] uproot non riesce a leggere {tree_name} da {path}: {e}")
+        return None
+    try:
+        import ROOT
+
+        f = ROOT.TFile.Open(path)
+        if not f or f.IsZombie():
+            raise OSError("file non apribile")
+        t = f.Get(tree_name)
+        if not t:
+            raise KeyError(f"TTree {tree_name} non trovato")
+        n = int(t.GetEntries())
+        f.Close()
+        return n
+    except Exception as e:
+        print(f"  [WARNING] impossibile leggere {tree_name} da {path}: {e}")
+        return None
+
+
+def computeChunks(input_list, inputdir, options):
+    """Per ogni input calcola quanti spezzoni histograms_RunNNNNN.root produrra'
+    la digitizzazione: ceil(eventi GEANT / eventi per spezzone).
+    Restituisce la lista di (nome, wget, n_spezzoni), senza gli input vuoti."""
+    result = []
+    print(
+        f"==> Conto gli eventi nel TTree '{options.tree}' degli input "
+        f"({options.events_per_chunk} eventi per spezzone)"
+    )
+    for input_name, wget in input_list:
+        nev = countGeantEvents(os.path.join(inputdir, input_name), options.tree)
+        if nev is None:
+            nchunks = options.max_chunks
+            print(
+                f"  {input_name}: eventi sconosciuti -> uso --max-chunks = {nchunks} presign"
+            )
+        elif nev == 0:
+            print(f"  [WARNING] {input_name}: 0 eventi, lo salto")
+            continue
+        else:
+            nchunks = -(-nev // options.events_per_chunk)  # ceil
+            print(f"  {input_name}: {nev} eventi -> {nchunks} spezzoni")
+        result.append((input_name, wget, nchunks))
+    return result
+
+
+def makePreSignsForInput(jobdir, iw, input_name, nchunks, options):
+    """Prepara i presign per i run 1..nchunks in jobdir/presign_job{iw}/."""
     pdir = Path(jobdir) / f"presign_job{iw}"
     pdir.mkdir(parents=True, exist_ok=True)
     for old in pdir.glob("*.json"):  # eventuali residui di sottomissioni precedenti
         old.unlink()
     print(
         f"  [PRESIGN] {input_name}: genero{' (dry-run, senza registrare)' if options.dry_run else ' e registro'} "
-        f"{options.max_chunks} presign in {pdir}"
+        f"{nchunks} presign in {pdir}"
     )
-    for run in range(1, options.max_chunks + 1):
+    for run in range(1, nchunks + 1):
         makePreSign(
             jobdir, str(pdir / f"run{run:05d}.json"), recoOutName(input_name, run), options
         )
@@ -177,7 +231,7 @@ if [ "$NDIGI" -eq 0 ]; then
     exit 1
 fi
 if [ "$NDIGI" -gt "$MAX_CHUNKS" ]; then
-    echo "ERROR: $NDIGI spezzoni ma solo $MAX_CHUNKS presign: rilancia con --max-chunks >= $NDIGI"
+    echo "ERROR: $NDIGI spezzoni ma solo $MAX_CHUNKS presign: controlla --events-per-chunk (o --max-chunks)"
     FAILED=1
 fi
 
@@ -192,7 +246,7 @@ for f in "${DIGI_FILES[@]}"; do
     run5=$(printf '%05d' "$run")
     json="$PRESIGN_DIR/run${run5}.json"
     if [ ! -f "$json" ]; then
-        echo "ERROR: nessun presign per il run $run (max-chunks=$MAX_CHUNKS): spezzone non ricostruito"
+        echo "ERROR: nessun presign per il run $run (presign preparati: $MAX_CHUNKS): spezzone non ricostruito"
         FAILED=1
         continue
     fi
@@ -237,11 +291,11 @@ echo DONE.
 """
 
 
-def makeJobRecoPart(input_name, presign_dir_name, options):
+def makeJobRecoPart(input_name, presign_dir_name, nchunks, options):
     return (
         JOB_RECO_TEMPLATE.replace("@@STEM@@", Path(input_name).stem)
         .replace("@@PRESIGN_DIR@@", presign_dir_name)
-        .replace("@@MAX_CHUNKS@@", str(options.max_chunks))
+        .replace("@@MAX_CHUNKS@@", str(nchunks))
         .replace("@@THREADS@@", str(options.threads))
         .replace("@@SERVICE@@", PRESIGN_SERVICE_URL)
     )
@@ -416,12 +470,26 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
+        "-E",
+        "--events-per-chunk",
+        type=int,
+        default=200,
+        help="Eventi per spezzone histograms_RunNNNNN.root (hardcoded nella digitizzazione)",
+    )
+    parser.add_argument(
+        "-T",
+        "--tree",
+        type=str,
+        default="nTuple",
+        help="Nome del TTree GEANT da cui contare gli eventi di ogni input",
+    )
+    parser.add_argument(
         "-N",
         "--max-chunks",
         type=int,
         default=20,
-        help="Numero massimo di spezzoni (histograms_RunNNNNN.root) che la digitizzazione "
-        "puo' produrre per ogni file GEANT: si generano altrettanti presign per input",
+        help="Numero di presign da preparare per un input di cui non si riesce "
+        "a leggere il numero di eventi (ripiego)",
     )
 
     parser.add_argument(
@@ -447,10 +515,14 @@ if __name__ == "__main__":
             'ERROR: inputdir should start with "/cnaf/cygno-"'
         )
 
-    input_wget_cmds = makeInputList(args.inputdir)
+    if args.events_per_chunk <= 0:
+        raise RuntimeError("ERROR: --events-per-chunk deve essere > 0")
+
+    # (nome, wget, n_spezzoni) per ogni input, calcolato una volta sola
+    input_wget_cmds = computeChunks(makeInputList(args.inputdir), args.inputdir, args)
     if len(input_wget_cmds) == 0:
         raise RuntimeError(
-            f"ERROR: no input ROOT files found in {args.inputdir}. Exit."
+            f"ERROR: no (non-empty) input ROOT files found in {args.inputdir}. Exit."
         )
 
     # crea il tar.gz del codice per la ricostruzione
@@ -523,7 +595,7 @@ if __name__ == "__main__":
         )
 
         for a, alpha, l, Lambda in batch:
-            print(f"\n---> Preparazione per (alpha={alpha:.4f}, Lambda={Lambda:.0f})")
+            print(f"\n---> Preparazione per (alpha={alpha:.3f}, Lambda={Lambda:.0f})")
             con_file_name = f"{jobdir}/conf_{a}-{l}.txt"
             os.system(f"cp {args.srcdir}/{args.config} {con_file_name}")
 
@@ -540,7 +612,7 @@ if __name__ == "__main__":
             replaceParam(
                 con_file_name,
                 "'alpha_G'               : 0.0209",
-                f"'alpha_G'               : {alpha:.4f}",
+                f"'alpha_G'               : {alpha:.3f}",
             )
 
             ijobdir = f"{jobdir}/digi_{a}-{l}"
@@ -549,11 +621,11 @@ if __name__ == "__main__":
             digi_cmd = f"\n./build-dir/digitizationpp ./{os.path.basename(con_file_name)} -I ./ -O ./"
 
             srcfiles = []
-            for iw, (input_name, wget) in enumerate(input_wget_cmds):
+            for iw, (input_name, wget, nchunks) in enumerate(input_wget_cmds):
                 job_file_name = f"{ijobdir}/job_{a}-{l}_job{iw}.sh"
 
-                # Presign per tutti i possibili spezzoni di questo input
-                presign_dir = makePreSignsForInput(ijobdir, iw, input_name, args)
+                # Un presign per ciascuno degli nchunks spezzoni di questo input
+                presign_dir = makePreSignsForInput(ijobdir, iw, input_name, nchunks, args)
 
                 with open(job_file_name, "w") as tmp_file:
                     tmp_filecont = jobstring
@@ -561,7 +633,7 @@ if __name__ == "__main__":
                     tmp_filecont += digi_cmd
                     tmp_filecont += f'\necho "DIGITIZATION DONE. NOW RUNNING RECONSTRUCTION..."\n'
                     tmp_filecont += makeJobRecoPart(
-                        input_name, os.path.basename(presign_dir), args
+                        input_name, os.path.basename(presign_dir), nchunks, args
                     )
                     tmp_file.write(tmp_filecont)
 
