@@ -21,6 +21,24 @@ ulimit -c 0 -S
 ulimit -c 0 -H
 set -e
 
+# Pulizia della scratch dir del WN alla fine del job, anche in caso di errore,
+# cosi' sul WN non resta nulla e condor non riporta indietro i file prodotti.
+# Per sicurezza cancella solo se siamo davvero nella scratch dir di condor.
+cleanup() {
+    rc=$?
+    set +e
+    echo "=== CLEANUP (exit code $rc) ==="
+    if [ -f .job.ad ] || [ -n "${_CONDOR_SCRATCH_DIR:-}" ]; then
+        find . -mindepth 1 -maxdepth 1 ! -name '_condor_*' ! -name '.*' -exec rm -rf {} +
+        echo "Rimossi i file prodotti in $(pwd). Restano:"
+        ls -A
+    else
+        echo "WARNING: $(pwd) non sembra la scratch dir di condor: non cancello nulla"
+    fi
+    exit $rc
+}
+trap cleanup EXIT
+
 # Experiment executable config
 export CVMFS_PARENT_DIR=""
 source /cvmfs/sft.cern.ch/lcg/views/LCG_105/x86_64-ubuntu2204-gcc11-opt/setup.sh
@@ -66,8 +84,14 @@ def makeInputList(inputdir):
     return wget_cmds
 
 
-def makePreSign(jobdir, jobnumber, outfile, options):
-    """Genera il file presign_jobN.json e lo registra sul servizio presigned.php,
+def recoOutName(input_name, run):
+    """Nome dell'output di ricostruzione sul cloud: ricorda l'input e lo spezzone,
+    es. pippo.root, run 3 -> reco_pippo_run00003_3D.root"""
+    return f"reco_{Path(input_name).stem}_run{run:05d}_3D.root"
+
+
+def makePreSign(jobdir, presign_json, outfile, options):
+    """Genera il json presigned per outfile e lo registra sul servizio presigned.php,
     cosi' che il job possa risolverlo (ottenendo un URL valido) al momento dell'upload,
     anche se e' passato piu' tempo della durata del presign originale."""
     BUCKET = options.bucket
@@ -75,9 +99,7 @@ def makePreSign(jobdir, jobnumber, outfile, options):
     # il nome del file (outfile) distingue i diversi input
     TAG = f"{options.storagedir}/{Path(jobdir).name}"
     FILETOKEN = "/tmp/token"
-    presign_json = f"{jobdir}/presign_job{jobnumber}.json"
 
-    print(f"  [PRESIGN] Generazione URL presigned per job_{jobnumber}...")
     cmd = [
         "/cvmfs/sft-cygno.infn.it/config/lib/presigned.py",
         "-u", ENDPOINT_URL,
@@ -90,14 +112,12 @@ def makePreSign(jobdir, jobnumber, outfile, options):
         res = subprocess.run(cmd, stdout=fout, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         raise RuntimeError(
-            f"ERROR: presigned.py fallito per job_{jobnumber}:\n{res.stderr}"
+            f"ERROR: presigned.py fallito per {outfile}:\n{res.stderr}"
         )
 
     # Registra il presign su SQL tramite il servizio php
     if options.dry_run:
-        print(f"  [PRESIGN] (dry-run) non registro {presign_json}")
         return
-    print(f"  [PRESIGN] Registrazione di {presign_json} su {PRESIGN_SERVICE_URL}")
     reg = subprocess.run(
         [
             "curl", "-fsS", "-X", "POST", PRESIGN_SERVICE_URL,
@@ -110,26 +130,120 @@ def makePreSign(jobdir, jobnumber, outfile, options):
     )
     if reg.returncode != 0:
         raise RuntimeError(
-            f"ERROR: registrazione del presign fallita per job_{jobnumber}:\n{reg.stderr}"
+            f"ERROR: registrazione del presign fallita per {outfile}:\n{reg.stderr}"
         )
-    if reg.stdout.strip():
-        print(f"  [PRESIGN] {reg.stdout.strip()}")
 
 
-def resolvePreSignCmd(jsonname):
-    """Comandi da eseguire nel job, prima dell'upload: chiede al servizio php
-    un presign valido. Se la risoluzione fallisce si tiene il json originale
-    (che puo' essere ancora valido) invece di far morire il job per via di set -e."""
-    tmpname = f"{jsonname}.resolved"
+def makePreSignsForInput(jobdir, iw, input_name, options):
+    """Il numero di spezzoni prodotti dalla digitizzazione si conosce solo sul WN,
+    quindi si preparano i presign per i run 1..max_chunks in jobdir/presign_job{iw}/.
+    Quelli non usati semplicemente scadono."""
+    pdir = Path(jobdir) / f"presign_job{iw}"
+    pdir.mkdir(parents=True, exist_ok=True)
+    for old in pdir.glob("*.json"):  # eventuali residui di sottomissioni precedenti
+        old.unlink()
+    print(
+        f"  [PRESIGN] {input_name}: genero{' (dry-run, senza registrare)' if options.dry_run else ' e registro'} "
+        f"{options.max_chunks} presign in {pdir}"
+    )
+    for run in range(1, options.max_chunks + 1):
+        makePreSign(
+            jobdir, str(pdir / f"run{run:05d}.json"), recoOutName(input_name, run), options
+        )
+    return str(pdir)
+
+
+# Parte del job dopo la digitizzazione: ricostruisce TUTTI gli spezzoni
+# histograms_RunNNNNN.root, rinomina ogni output in modo che ricordi l'input,
+# risolve il presign e copia su cloud. Un errore su uno spezzone non ferma gli altri;
+# il job esce con codice != 0 se qualcosa e' andato storto.
+JOB_RECO_TEMPLATE = r"""
+set +e
+INPUT_STEM="@@STEM@@"
+PRESIGN_DIR="@@PRESIGN_DIR@@"
+MAX_CHUNKS=@@MAX_CHUNKS@@
+THREADS=@@THREADS@@
+PRESIGN_SERVICE_URL="@@SERVICE@@"
+FAILED=0
+NUPLOADED=0
+
+shopt -s nullglob
+DIGI_FILES=(histograms_Run*.root)
+shopt -u nullglob
+NDIGI=${#DIGI_FILES[@]}
+echo "La digitizzazione ha prodotto $NDIGI spezzoni: ${DIGI_FILES[*]}"
+if [ "$NDIGI" -eq 0 ]; then
+    echo "ERROR: nessun file histograms_Run*.root prodotto dalla digitizzazione"
+    exit 1
+fi
+if [ "$NDIGI" -gt "$MAX_CHUNKS" ]; then
+    echo "ERROR: $NDIGI spezzoni ma solo $MAX_CHUNKS presign: rilancia con --max-chunks >= $NDIGI"
+    FAILED=1
+fi
+
+for f in "${DIGI_FILES[@]}"; do
+    runstr=${f#histograms_Run}
+    runstr=${runstr%.root}
+    if ! [[ "$runstr" =~ ^[0-9]+$ ]]; then
+        echo "WARNING: nome inatteso $f, salto"
+        continue
+    fi
+    run=$((10#$runstr))
+    run5=$(printf '%05d' "$run")
+    json="$PRESIGN_DIR/run${run5}.json"
+    if [ ! -f "$json" ]; then
+        echo "ERROR: nessun presign per il run $run (max-chunks=$MAX_CHUNKS): spezzone non ricostruito"
+        FAILED=1
+        continue
+    fi
+
+    echo "=== RECONSTRUCTION run $run ($f) ==="
+    python3 reconstruction.py configFile_MC.txt --pdir plots --max-entries -1 -j$THREADS -r $run -t ./
+    rc=$?
+    recoout="reco_run${run5}_3D.root"
+    if [ $rc -ne 0 ] || [ ! -f "$recoout" ]; then
+        echo "ERROR: ricostruzione del run $run fallita (rc=$rc) o $recoout mancante"
+        FAILED=1
+        continue
+    fi
+    outname="reco_${INPUT_STEM}_run${run5}_3D.root"
+    mv -f "$recoout" "$outname"
+
+    # Rinnova il presign tramite il servizio php; se fallisce prova col json originale
+    if curl -fsS -X POST "$PRESIGN_SERVICE_URL" -F 'action=resolve' -F "file=@$json" -o "$json.resolved"; then
+        mv -f "$json.resolved" "$json"
+    else
+        echo "WARNING: resolve del presign fallito per $json, uso il json originale"
+        rm -f "$json.resolved"
+    fi
+
+    ./s3upload_put.py "$json"
+    rc=$?
+    echo "copy file $outname: $rc"
+    if [ $rc -ne 0 ]; then
+        FAILED=1
+    else
+        NUPLOADED=$((NUPLOADED+1))
+        rm -f "$outname" "$f"   # libera spazio subito
+    fi
+done
+
+echo "Caricati su cloud $NUPLOADED / $NDIGI file di ricostruzione"
+if [ $FAILED -ne 0 ]; then
+    echo "ERROR: almeno uno spezzone non e' stato ricostruito o copiato"
+    exit 1
+fi
+echo DONE.
+"""
+
+
+def makeJobRecoPart(input_name, presign_dir_name, options):
     return (
-        f"\nif curl -fsS -X POST '{PRESIGN_SERVICE_URL}' -F 'action=resolve' "
-        f"-F 'file=@{jsonname}' -o {tmpname}; then"
-        f"\n    mv -f {tmpname} {jsonname}"
-        f"\n    echo \"presign {jsonname} risolto\""
-        f"\nelse"
-        f"\n    echo \"WARNING: resolve del presign fallito, uso il json originale\""
-        f"\n    rm -f {tmpname}"
-        f"\nfi"
+        JOB_RECO_TEMPLATE.replace("@@STEM@@", Path(input_name).stem)
+        .replace("@@PRESIGN_DIR@@", presign_dir_name)
+        .replace("@@MAX_CHUNKS@@", str(options.max_chunks))
+        .replace("@@THREADS@@", str(options.threads))
+        .replace("@@SERVICE@@", PRESIGN_SERVICE_URL)
     )
 
 
@@ -168,7 +282,7 @@ preserve_relative_paths = True
     )
     for isrc, src in enumerate(srcFiles):
         condor_file.write(
-            f"transfer_input_files = {os.path.abspath(options.srcdir)}/build-dir, {os.path.abspath(options.srcdir)}/VignettingMap, {os.path.abspath(options.srcdir)}/pmt, {os.path.abspath(cfgFile)}, {os.path.abspath(src)}, code.tgz, /cvmfs/sft-cygno.infn.it/config/lib/s3upload_put.py, {jobdir}/presign_job{isrc}.json\n"
+            f"transfer_input_files = {os.path.abspath(options.srcdir)}/build-dir, {os.path.abspath(options.srcdir)}/VignettingMap, {os.path.abspath(options.srcdir)}/pmt, {os.path.abspath(cfgFile)}, {os.path.abspath(src)}, code.tgz, /cvmfs/sft-cygno.infn.it/config/lib/s3upload_put.py, {os.path.abspath(jobdir)}/presign_job{isrc}\n"
         )
         condor_file.write(f"arguments = {os.path.basename(src)} \nqueue \n\n")
 
@@ -302,6 +416,15 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
+        "-N",
+        "--max-chunks",
+        type=int,
+        default=20,
+        help="Numero massimo di spezzoni (histograms_RunNNNNN.root) che la digitizzazione "
+        "puo' produrre per ogni file GEANT: si generano altrettanti presign per input",
+    )
+
+    parser.add_argument(
         "-d",
         "--dry-run",
         action="store_true",
@@ -424,29 +547,24 @@ if __name__ == "__main__":
             os.system(f"mkdir -m 777 -p {ijobdir}")
 
             digi_cmd = f"\n./build-dir/digitizationpp ./{os.path.basename(con_file_name)} -I ./ -O ./"
-            reco_cmd = f"\npython3 reconstruction.py configFile_MC.txt --pdir plots --max-entries -1 -j{args.threads} -r 1 -t ./ \n"
-            
+
             srcfiles = []
             for iw, (input_name, wget) in enumerate(input_wget_cmds):
                 job_file_name = f"{ijobdir}/job_{a}-{l}_job{iw}.sh"
-                reco_default_out = "reco_run00001_3D.root"
-                # nome dell'output che ricorda l'input, es. pippo.root -> reco_pippo_3D.root
-                outfile_name = f"reco_{Path(input_name).stem}_3D.root"
+
+                # Presign per tutti i possibili spezzoni di questo input
+                presign_dir = makePreSignsForInput(ijobdir, iw, input_name, args)
 
                 with open(job_file_name, "w") as tmp_file:
                     tmp_filecont = jobstring
                     tmp_filecont += f"\n{wget}"
                     tmp_filecont += digi_cmd
-                    tmp_filecont += f'\necho "DIGITIZATION DONE. NOW RUNNING RECONSTRUCTION..."'
-                    tmp_filecont += reco_cmd
-                    tmp_filecont += f"\nmv -f {reco_default_out} {outfile_name}"
-                    tmp_filecont += resolvePreSignCmd(f"presign_job{iw}.json")
-                    tmp_filecont += f"\n./s3upload_put.py presign_job{iw}.json"
-                    tmp_filecont += "\necho DONE.\n"
+                    tmp_filecont += f'\necho "DIGITIZATION DONE. NOW RUNNING RECONSTRUCTION..."\n'
+                    tmp_filecont += makeJobRecoPart(
+                        input_name, os.path.basename(presign_dir), args
+                    )
                     tmp_file.write(tmp_filecont)
 
-                # Genera il file presign FRESCO immediatamente prima del submit
-                makePreSign(ijobdir, iw, outfile_name, args)
                 srcfiles.append(job_file_name)
 
             # Crea il file submit.condor per questo blocco specifico
