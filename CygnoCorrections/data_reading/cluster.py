@@ -94,11 +94,12 @@ def build_clusters_from_event(
         
         start = int(arrays["sc_redpixIdx"][iev][isc])
 
-        end = (
-            int(arrays["sc_redpixIdx"][iev][isc + 1])
-            if isc < nSc - 1
-            else len(arrays["redpix_ix"][iev])
-        )
+        # fine = primo indice valido (>= 0) successivo; i cluster senza pixel
+        # salvati hanno sc_redpixIdx = -1 e non devono troncare il precedente.
+        # Su file in cui tutti i cluster hanno pixel e' identico a idx[isc + 1].
+        nxt = np.asarray(arrays["sc_redpixIdx"][iev][isc + 1:nSc])
+        nxt = nxt[nxt > start]
+        end = int(nxt[0]) if len(nxt) else len(arrays["redpix_ix"][iev])
 
         if start < 0 or end <= start:
             continue
