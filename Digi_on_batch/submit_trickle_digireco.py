@@ -191,7 +191,9 @@ def computeChunks(input_list, inputdir, options):
 
 
 def makePreSignsForInput(jobdir, iw, input_name, nchunks, options):
-    """Prepara i presign per i run 1..nchunks in jobdir/presign_job{iw}/."""
+    """Prepara in jobdir/presign_job{iw}/ i presign per gli OUTPUT DI RICOSTRUZIONE
+    (reco_<input>_runNNNNN_3D.root) degli spezzoni first_run .. first_run+nchunks-1.
+    Gli spezzoni della digitizzazione (histograms_Run*.root) non vengono mai caricati."""
     pdir = Path(jobdir) / f"presign_job{iw}"
     pdir.mkdir(parents=True, exist_ok=True)
     for old in pdir.glob("*.json"):  # eventuali residui di sottomissioni precedenti
@@ -200,7 +202,7 @@ def makePreSignsForInput(jobdir, iw, input_name, nchunks, options):
         f"  [PRESIGN] {input_name}: genero{' (dry-run, senza registrare)' if options.dry_run else ' e registro'} "
         f"{nchunks} presign in {pdir}"
     )
-    for run in range(1, nchunks + 1):
+    for run in range(options.first_run, options.first_run + nchunks):
         makePreSign(
             jobdir, str(pdir / f"run{run:05d}.json"), recoOutName(input_name, run), options
         )
@@ -246,7 +248,7 @@ for f in "${DIGI_FILES[@]}"; do
     run5=$(printf '%05d' "$run")
     json="$PRESIGN_DIR/run${run5}.json"
     if [ ! -f "$json" ]; then
-        echo "ERROR: nessun presign per il run $run (presign preparati: $MAX_CHUNKS): spezzone non ricostruito"
+        echo "ERROR: manca $json, il presign per l'output reco dello spezzone $f (run $run): spezzone non ricostruito. Presign disponibili: $(ls $PRESIGN_DIR | tr '\n' ' ')"
         FAILED=1
         continue
     fi
@@ -482,6 +484,12 @@ if __name__ == "__main__":
         type=str,
         default="nTuple",
         help="Nome del TTree GEANT da cui contare gli eventi di ogni input",
+    )
+    parser.add_argument(
+        "--first-run",
+        type=int,
+        default=0,
+        help="Numero del primo spezzone prodotto dalla digitizzazione (histograms_Run00000.root -> 0)",
     )
     parser.add_argument(
         "-N",
